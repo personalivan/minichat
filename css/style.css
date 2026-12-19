@@ -346,18 +346,25 @@ html[data-theme="dark"] .menu-item.copied { color: #4cd787; }
   flex: 1; border: none; border-radius: 999px; cursor: pointer;
   padding: 7px 10px; font: 600 12.5px Inter, sans-serif;
   background: var(--pill); color: var(--muted);
-  /* background НЕ транзишеним: WebKit (iPhone) при переключении класса
-     с градиентом из CSS-переменной перестаёт рисовать красную заливку —
-     активная вкладка «Личные/Группы» в тёмной теме оставалась серой */
   transition: color .15s;
+  /* Заливка активной вкладки — через ::after с opacity, а не background
+     активного класса: WebKit (iPhone) при динамическом переключении класса
+     перестаёт перерисовывать фон элемента (в тёмной теме заливка исчезала).
+     Слой существует всегда, переключается только прозрачность — это WebKit
+     рисует надёжно. isolation не даёт слою уйти под соседей. */
+  position: relative; isolation: isolate;
+}
+.room-tab::after {
+  content: ""; position: absolute; inset: 0; z-index: -1;
+  border-radius: inherit;
+  background: linear-gradient(135deg, #ff5a7a 0%, #e60023 100%);
+  opacity: 0; pointer-events: none;
+  transition: opacity .15s;
 }
 .room-tab:hover { background: #e7e8ec; }
 html[data-theme="dark"] .room-tab:hover { background: rgba(255,255,255,.08); }
-.room-tab.active {
-  background-color: #e60023;
-  background-image: linear-gradient(135deg, #ff5a7a 0%, #e60023 100%);
-  color: #fff; box-shadow: 0 3px 10px rgba(230,0,35,.25);
-}
+.room-tab.active { color: #fff; box-shadow: 0 3px 10px rgba(230,0,35,.25); }
+.room-tab.active::after { opacity: 1; }
 .room-list { flex: 1; overflow-y: auto; padding: 8px 12px 14px; display: flex; flex-direction: column; gap: 4px; }
 
 .room-item {
@@ -498,7 +505,7 @@ html[data-theme="dark"] .scroll-down { background: rgba(38, 42, 51, .96); border
   font-family: inherit; font-weight: 700; font-size: 15px;
   border: 1px solid var(--line); border-radius: 10px;
   padding: 6px 10px; outline: none;
-  width: 240px; max-width: 45vw;
+  width: 240px; max-width: 100%; min-width: 0;
   background: #fff; color: var(--text);
   transition: border-color .15s, box-shadow .15s;
 }
@@ -706,9 +713,11 @@ html[data-theme="dark"] .msg-row.msg-selected .bubble { filter: brightness(1.25)
 .composer > .icon-btn, .composer > .attach-wrap { flex-shrink: 0; }
 /* iOS автоувеличивает страницу при фокусе на поле с кеглем < 16px —
    из-за этого «приложение меняет размер» при наборе и после отправки
-   (статусная строка наезжает на шапку). На тач-устройствах поля — 16px */
+   (статусная строка наезжает на шапку). На тач-устройствах поля — 16px.
+   Инпут переименования чата тоже: без него iOS увеличивал страницу при
+   правке имени и не возвращал масштаб («размер чата не возвращается») */
 @media (hover: none) and (pointer: coarse) {
-  .input, #search-input, #msg-input { font-size: 16px; }
+  .input, #search-input, #msg-input, .chat-title-input { font-size: 16px; }
 }
 
 .rec-bar, .upload-bar {
@@ -740,6 +749,62 @@ html[data-theme="dark"] .msg-row.msg-selected .bubble { filter: brightness(1.25)
   animation: pop-in .18s ease;
 }
 html[data-theme="dark"] .compose-bar { background: rgba(30, 34, 42, .97); border-color: rgba(255, 255, 255, .07); }
+
+/* ---------- Панель вложения до отправки (фото/файл + голосовое) ---------- */
+.pending-bar {
+  position: absolute;
+  left: 0; right: 0; bottom: calc(100% + 10px);
+  background: rgba(255, 255, 255, .95);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(16, 24, 40, .06);
+  border-radius: 18px;
+  box-shadow: var(--shadow-lg);
+  padding: 8px 10px;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  z-index: 20;
+  animation: pop-in .18s ease;
+}
+html[data-theme="dark"] .pending-bar { background: rgba(30, 34, 42, .97); border-color: rgba(255, 255, 255, .07); }
+.pending-part { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.pending-thumb { width: 52px; height: 52px; object-fit: cover; border-radius: 10px; display: block; }
+.pending-file {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 10px; border-radius: 10px;
+  background: rgba(16, 24, 40, .06);
+  max-width: 180px;
+}
+html[data-theme="dark"] .pending-file { background: rgba(255, 255, 255, .08); }
+.pending-file svg { width: 18px; height: 18px; flex: none; }
+.pending-file-name {
+  font-size: 13px; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.pending-voice { flex: 1; min-width: 200px; }
+.pending-voice-label { color: var(--muted); display: flex; }
+.pending-voice-label svg { width: 16px; height: 16px; }
+.pending-voice .voice-player { flex: 1; min-width: 0; }
+
+/* ---------- «Переслано от …» ---------- */
+.fw-from {
+  font-size: 12.5px; font-style: italic;
+  color: var(--muted);
+  margin: 1px 0 4px;
+}
+
+/* ---------- Разделитель «Непрочитанные сообщения» ---------- */
+.unread-divider {
+  display: flex; align-items: center; gap: 10px;
+  margin: 10px 4px;
+  color: var(--accent);
+  font-size: 12px; font-weight: 700;
+  white-space: nowrap;
+}
+.unread-divider::before, .unread-divider::after {
+  content: ""; flex: 1; height: 1px;
+  background: var(--accent);
+  opacity: .35;
+}
 .compose-quote {
   flex: 1; min-width: 0;
   border-left: 3px solid var(--accent);
@@ -813,14 +878,19 @@ html[data-theme="dark"] .reply-quote { background: rgba(255, 255, 255, .07); }
   font-family: inherit; font-size: 13px; font-weight: 600;
   background: var(--pill); color: var(--muted);
   cursor: pointer;
-  /* background без транзишена — см. комментарий у .room-tab (WebKit-баг с градиентом) */
   transition: color .15s, box-shadow .15s;
+  /* заливка активного состояния через ::after — см. комментарий у .room-tab */
+  position: relative; isolation: isolate;
 }
-.admin-tab.active {
-  background-color: #e60023;
-  background-image: linear-gradient(135deg, #ff5a7a 0%, #e60023 100%);
-  color: #fff; box-shadow: 0 4px 14px rgba(230, 0, 35, .30);
+.admin-tab::after {
+  content: ""; position: absolute; inset: 0; z-index: -1;
+  border-radius: inherit;
+  background: linear-gradient(135deg, #ff5a7a 0%, #e60023 100%);
+  opacity: 0; pointer-events: none;
+  transition: opacity .15s;
 }
+.admin-tab.active { color: #fff; box-shadow: 0 4px 14px rgba(230, 0, 35, .30); }
+.admin-tab.active::after { opacity: 1; }
 /* На телефоне 4 вкладки не влезают в один ряд — переносим на два (2+2) */
 @media (max-width: 480px) {
   .admin-tabs { flex-wrap: wrap; overflow-x: visible; }
@@ -1240,7 +1310,8 @@ html[data-theme="dark"] .reply-quote { background: rgba(255, 255, 255, .07); }
   .admin-panel { width: 100vw; }
   .composer { margin: 4px 8px 10px; }
   .chat-head { padding: 8px 12px; }
-  .chat-title-input { width: 46vw; }
+  /* инпут переименования сжимается вместе с шапкой, не наезжая на иконки */
+  .chat-title-input { width: 46vw; max-width: 100%; }
   /* строки админ-панели: на узком экране контролы переносятся на вторую строку */
   .admin-row { flex-wrap: wrap; row-gap: 8px; position: relative; }
   .admin-row-info { flex: 1 1 calc(100% - 46px); }
@@ -1279,11 +1350,14 @@ html[data-theme="dark"] .reply-quote { background: rgba(255, 255, 255, .07); }
 .lightbox-close {
   position: fixed; top: 12px; right: 12px;
   width: 40px; height: 40px; border: none; border-radius: 50%;
-  background: rgba(255, 255, 255, 0.12); color: #fff;
+  /* красный крестик — заметен на любом фото (был полупрозрачно-белым
+     и терялся на светлых снимках) */
+  background: #e60023; color: #fff;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
   display: flex; align-items: center; justify-content: center;
   cursor: pointer; transition: background 0.15s;
 }
-.lightbox-close:hover { background: rgba(255, 255, 255, 0.25); }
+.lightbox-close:hover { background: #ff3355; }
 .lightbox-close svg { width: 22px; height: 22px; }
 .lightbox-counter {
   position: fixed; top: 20px; left: 20px;
@@ -1293,6 +1367,20 @@ html[data-theme="dark"] .reply-quote { background: rgba(255, 255, 255, .07); }
 @media (max-width: 640px) {
   .lb-prev { left: 4px; }
   .lb-next { right: 4px; }
+}
+
+/* ---------------- Подпись к медиа (фото + текст, голосовое + текст) -------- */
+.msg-caption {
+  font-size: 15px; line-height: 1.35;
+  white-space: pre-wrap; word-wrap: break-word;
+  margin-top: 6px;
+  user-select: text; -webkit-user-select: text;
+}
+
+/* Ошибки форм внутри самих форм (смена пароля, модалка группы) */
+.profile-pass-error, .confirm-error {
+  color: #e60023; font-size: 13px; font-weight: 600;
+  min-height: 0; margin: 4px 0 0;
 }
 
 /* Лимит чатов в настройках админки */
@@ -1307,3 +1395,55 @@ html[data-theme="dark"] .reply-quote { background: rgba(255, 255, 255, .07); }
 .admin-reg .admin-subhead h4 { margin-top: 16px; }
 .admin-reg .switch-row { margin-top: 2px; }
 #admin-maxrooms-save, #admin-maxusermb-save { margin-top: 12px; }
+
+/* ===== Батч 17 ===== */
+
+/* Липкая дата при прокрутке чата (pill уже с фоном и blur — не прозрачит) */
+.day-sep {
+  position: sticky;
+  top: 8px;
+  z-index: 5;
+}
+
+/* Клик по аватарке открывает карточку профиля */
+.msg-avatar .avatar, #chat-avatar { cursor: pointer; }
+
+/* Карточка профиля */
+.confirm-card.profile-card {
+  text-align: center;
+  width: 280px;
+  max-width: calc(100vw - 48px);
+}
+.profile-avatar {
+  width: 96px; height: 96px; font-size: 34px;
+  margin: 2px auto 10px;
+}
+.profile-nick { margin: 0 0 4px; font-size: 17px; font-weight: 600; }
+.profile-status { font-size: 13px; color: var(--muted); }
+.profile-status.online { color: #2e9e5b; font-weight: 600; }
+/* кнопки карточки: ряд с зазором, как в других модалках */
+.confirm-card.profile-card .confirm-row { margin-top: 20px; }
+.confirm-card.profile-card .confirm-row .btn-primary,
+.confirm-card.profile-card .confirm-row .btn-secondary { width: auto; flex: 1; padding: 12px; }
+
+/* Единый пустой блок списков: иконка в круге + текст по центру */
+.empty-state {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 14px; text-align: center;
+  padding: 56px 24px;
+  color: var(--muted); font-size: 14px; line-height: 1.55;
+}
+.empty-state .empty-ico {
+  width: 64px; height: 64px; border-radius: 50%;
+  background: var(--accent-soft); color: var(--accent);
+  display: flex; align-items: center; justify-content: center;
+  flex-shrink: 0;
+}
+.empty-state .empty-ico svg { width: 28px; height: 28px; }
+
+/* Разделитель «Или лично:» в окне пересылки */
+.fw-users-sep {
+  font-size: 12px; font-weight: 600; color: var(--muted);
+  text-transform: uppercase; letter-spacing: .4px;
+  margin: 10px 2px 4px; text-align: left;
+}

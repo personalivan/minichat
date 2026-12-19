@@ -85,7 +85,6 @@
           <input id="reg-password" class="input" type="password" placeholder="Пароль (мин. 6 символов)" autocomplete="new-password">
           <button type="button" class="pass-eye" data-eye="reg-password" title="Показать пароль" data-icon="eye"></button>
         </div>
-        <p class="hint muted">Первый зарегистрированный пользователь становится администратором.</p>
         <button class="btn-primary" type="submit">Создать аккаунт</button>
       </form>
 
@@ -195,6 +194,7 @@
               </div>
               <button id="compose-cancel-btn" class="icon-btn sm" title="Отменить" data-icon="x"></button>
             </div>
+            <div id="pending-bar" class="pending-bar hidden"></div>
             <div id="attach-wrap" class="attach-wrap">
               <button id="attach-btn" class="icon-btn" title="Прикрепить" data-icon="clip"></button>
               <div id="attach-menu" class="menu hidden up">

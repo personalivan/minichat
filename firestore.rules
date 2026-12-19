@@ -168,6 +168,7 @@ service cloud.firestore {
           || (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('mediaBytes', 0)
                 == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('mediaBytes', 0)
                    + request.resource.data.mediaData.size()
+                   + request.resource.data.get('voiceData', '').size()
               && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('mediaBytes', 0)
                 <= maxUserMbLimit() * 1048576);
       }

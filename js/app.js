@@ -47,6 +47,16 @@ function fmtDur(sec) {
   return Math.floor(sec / 60) + ":" + ("0" + (sec % 60)).slice(-2);
 }
 
+/* Подпись под медиа (фото/голосовое/файл/видео): текст, набранный в поле
+   ввода в момент отправки, отображается под медиа — как подпись к фото
+   в Telegram */
+function makeCaption(text) {
+  var cap = document.createElement("div");
+  cap.className = "msg-caption";
+  cap.textContent = String(text || "").slice(0, 4000);
+  return cap;
+}
+
 /* Плеер голосового сообщения: кнопка play/пауза + перемотка по дорожке
    (нативный <audio controls> на iPhone открывается системным плеером
    на весь экран и не даёт нормальной перемотки) */
@@ -111,7 +121,10 @@ function fmtDay(ts) {
   if (d.toDateString() === now.toDateString()) return "Сегодня";
   var y = new Date(now.getTime() - 86400000);
   if (d.toDateString() === y.toDateString()) return "Вчера";
-  return d.toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
+  // прошлые годы — с годом, иначе «1 января» неотличимо от текущего года
+  var opts = { day: "numeric", month: "long" };
+  if (d.getFullYear() !== now.getFullYear()) opts.year = "numeric";
+  return d.toLocaleDateString("ru-RU", opts);
 }
 function randomId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 
@@ -152,6 +165,7 @@ var ICONS = {
   checkcheck: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>',
   chevrondown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
   reply: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>',
+  forward: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/></svg>',
   music: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
   chevdown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
   play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 3l14 9-14 9V3z"/></svg>',
@@ -268,6 +282,10 @@ var state = {
   unsub: { rooms: null, msgs: null, users: null, meDoc: null, typing: null },
   editingId: null,
   replyTo: null,      // {id, nick, text} — сообщение, на которое отвечаем
+  // Стейджинг вложения до отправки: { media: {kind, dataUrl, mime, name, size} | null,
+  // voice: {dataUrl, dur} | null } — фото/файл и голосовое собираются в одно
+  // сообщение, текст из поля ввода становится подписью
+  pending: null,
   mediaRecorder: null,
   recChunks: [],
   recTimer: null,
@@ -279,6 +297,9 @@ var state = {
   pendingJoin: null,
   lastTypingSent: 0,
   lastReadMark: {},
+  // Базлайн разделителя «Непрочитанные» — серверное время новейшего
+  // прочитанного сообщения текущей комнаты (обновляется у низа)
+  unreadSince: 0,
   // Разделение чатов как в Telegram: all / dm / groups
   roomFilter: (function () { try { return localStorage.getItem("mg-room-filter") || "all"; } catch (e) { return "all"; } })(),
   // Размеры пагинации сообщений: живое окно (real-time) и страница «ещё»
@@ -367,6 +388,8 @@ function registrationDisabled() {
 
 function register(nickname, email, password) {
   if (!nickname || nickname.trim().length < 2) { $("auth-error").textContent = "Введите имя (мин. 2 символа)"; return; }
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) { $("auth-error").textContent = "Введите корректный email"; return; }
+  if (!password || password.length < 6) { $("auth-error").textContent = "Пароль: минимум 6 символов"; return; }
   setAuthBusy(true);
   registrationDisabled().then(function (dis) {
     if (dis) {
@@ -382,6 +405,8 @@ function register(nickname, email, password) {
 }
 
 function login(email, password) {
+  if (!email || !email.trim()) { $("auth-error").textContent = "Введите email"; return; }
+  if (!password) { $("auth-error").textContent = "Введите пароль"; return; }
   setAuthBusy(true);
   // ВАЖНО: setAuthBusy(false) очищает auth-error — текст ошибки ставим ПОСЛЕ него
   state.fb.auth.signInWithEmailAndPassword(email.trim(), password)
@@ -726,8 +751,9 @@ function openRoom(name, forceId, opts) {
       state._searchCache = null;   // кеш поиска — только на комнату
       closeMsgSearch();
       resetCompose();
-      $("msg-input").value = "";
-      autoGrow($("msg-input"));
+      state.pending = null;
+      renderPending();
+      restoreDraft(id); // черновик чата возвращается в поле ввода
 
       $("chat-placeholder").classList.add("hidden");
       $("chat-view").classList.remove("hidden");
@@ -738,6 +764,9 @@ function openRoom(name, forceId, opts) {
       renderChatSub();
       refreshChatControls();
       markRoomRead(id);
+      // базлайн «непрочитанных» обнулить: первый снапшот заполнит его
+      // серверным временем новейшего сообщения (при открытии всё прочитано)
+      state.unreadSince = 0;
 
       state.unsub.msgs = ref.collection("messages")
         .orderBy("createdAt", "desc").limit(MSGS_WINDOW)
@@ -767,7 +796,7 @@ function openRoom(name, forceId, opts) {
           var box = $("messages");
           var nearBottom = !box.scrollHeight ||
             box.scrollHeight - box.scrollTop - box.clientHeight < 120;
-          if (nearBottom) markRoomRead(id);
+          if (nearBottom) { markRoomRead(id); state.unreadSince = newestMsgTs(); }
         }, function (err) { toast("Нет доступа: " + err.message); });
 
       // Индикатор «печатает…»: слушаем подколлекцию typing.
@@ -904,7 +933,7 @@ function startLastSeen() {
   });
 }
 function fmtLastSeen(ms) {
-  if (!ms) return "не в сети";
+  if (!ms) return "давно не был(а) в сети";
   var d = Date.now() - ms;
   if (d < 70 * 1000) return "в сети";
   if (d < 60 * 60 * 1000) return "был(а) " + Math.max(1, Math.floor(d / 60000)) + " мин назад";
@@ -993,6 +1022,91 @@ function openDm(uid) {
   toast("Диалог с «" + otherNick + "»");
 }
 
+/* Найти или создать диалог с пользователем, НЕ открывая чат.
+   Возвращает Promise { id, title } — для пересылки «кому-то лично». */
+function ensureDm(uid) {
+  var u = state.users[uid] || {};
+  var pair = [state.user.uid, uid].sort();
+  var existing = null;
+  state.rooms.forEach(function (r) {
+    if (!existing && r.dm && r.dm.length === 2 &&
+        r.dm[0] === pair[0] && r.dm[1] === pair[1]) existing = r;
+  });
+  if (existing) {
+    return Promise.resolve({ id: existing.id, title: roomTitle(existing) });
+  }
+  var title = u.nickname || "Пользователь";
+  var id = "dm-" + pair.join("-");
+  // бывший диалог под детерминированным id стал группой — суффиксуем
+  var busy = state.rooms.some(function (r) { return r.id === id && !r.dm; });
+  if (busy) {
+    var n = 2;
+    while (state.rooms.some(function (r) { return r.id === id + "-" + n; })) n++;
+    id = id + "-" + n;
+  }
+  return state.fb.db.collection("rooms").doc(id).set({
+    name: title,
+    dm: pair,
+    owner: state.user.uid,
+    members: pair,
+    admins: [state.user.uid],
+    createdBy: state.user.uid,
+    createdAt: firebase.firestore.FieldValue.serverTimestamp()
+  }).then(function () { return { id: id, title: title }; })
+    // create не прошёл, потому что диалог уже создал собеседник —
+    // всё равно пробуем переслать (мы участник по members)
+    .catch(function () { return { id: id, title: title }; });
+}
+
+/* Карточка профиля: клик по аватарке в чате — фото крупно, ник, статус
+   «в сети»/«был(а) N назад», кнопка «Написать» (личный диалог). */
+function openProfileCard(uid) {
+  var u = state.users[uid];
+  if (!u) return;
+  var backdrop = document.createElement("div");
+  backdrop.className = "confirm-backdrop";
+  var card = document.createElement("div");
+  card.className = "confirm-card profile-card";
+
+  var close = function () { document.removeEventListener("keydown", onKey); backdrop.remove(); };
+  var onKey = function (e) { if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+
+  var av = document.createElement("div");
+  av.className = "avatar profile-avatar";
+  paintAvatar(av, u);
+  var nick = document.createElement("h3");
+  nick.className = "profile-nick";
+  nick.textContent = u.nickname || "?";
+  var st = document.createElement("div");
+  st.className = "profile-status";
+  var ms = u.lastSeen ? (u.lastSeen.toMillis ? u.lastSeen.toMillis() : 0) : 0;
+  st.textContent = fmtLastSeen(ms);
+  st.classList.toggle("online", !!ms && Date.now() - ms < 70 * 1000);
+
+  card.appendChild(av); card.appendChild(nick); card.appendChild(st);
+
+  var actions = document.createElement("div");
+  actions.className = "confirm-row";
+  if (uid !== state.user.uid) {
+    var write = document.createElement("button");
+    write.className = "btn-primary";
+    write.textContent = "Написать";
+    write.addEventListener("click", function () { close(); openDm(uid); });
+    actions.appendChild(write);
+  }
+  var cancel = document.createElement("button");
+  cancel.className = "btn-secondary";
+  cancel.textContent = "Закрыть";
+  cancel.addEventListener("click", function () { close(); });
+  actions.appendChild(cancel);
+  card.appendChild(actions);
+
+  backdrop.appendChild(card);
+  backdrop.addEventListener("click", function (e) { if (e.target === backdrop) close(); });
+  document.body.appendChild(backdrop);
+}
+
 
 /* Выбор собеседника для личного чата (кнопка «＋» на вкладке «Личные») */
 function askWhoToWrite() {
@@ -1066,6 +1180,9 @@ function askNewGroup(prefill) {
   nameIn.placeholder = "Название чата";
   nameIn.maxLength = 32;
   nameIn.value = prefill || "";
+  var nameErr = document.createElement("div");
+  nameErr.className = "confirm-error";
+  nameIn.addEventListener("input", function () { nameErr.textContent = ""; });
 
   var label = document.createElement("div");
   label.className = "confirm-text muted";
@@ -1077,6 +1194,7 @@ function askNewGroup(prefill) {
 
   card.appendChild(title);
   card.appendChild(nameIn);
+  card.appendChild(nameErr);
   card.appendChild(label);
 
   var list = document.createElement("div");
@@ -1125,7 +1243,7 @@ function askNewGroup(prefill) {
   ok.textContent = "Создать";
   ok.addEventListener("click", function () {
     var nm = nameIn.value.trim();
-    if (!nm) { nameIn.focus(); return; }
+    if (!nm) { nameErr.textContent = "Введите название чата"; nameIn.focus(); return; }
     var uids = Object.keys(picked).filter(function (k) { return picked[k]; });
     close();
     createGroup(nm, uids);
@@ -1258,6 +1376,17 @@ document.addEventListener("click", function (e) {
 /* ---------------- Непрочитанные ---------------- */
 // Отмечаем комнату прочитанной (в своем документе users/{uid}.reads).
 // Пересылается вся карта reads — обновление не чаще раза в 2 секунды.
+// Новейшее подтверждённое серверное время сообщения в живом окне.
+// Служит базлайном «непрочитанных»: server-времена с обеих сторон сравнения,
+// поэтому расхождение часов клиент/сервер на границу не влияет.
+function newestMsgTs() {
+  for (var i = state.msgOrder.length - 1; i >= 0; i--) {
+    var m = state.msgs[state.msgOrder[i]];
+    if (m && m.createdAt) return m.createdAt.toMillis();
+  }
+  return 0;
+}
+
 function markRoomRead(roomId) {
   if (!state.me || !roomId) return;
   var now = Date.now();
@@ -1289,6 +1418,8 @@ function leaveRoom() {
   state._searchCache = null;
   closeMsgSearch();
   resetCompose();
+  state.pending = null;
+  renderPending();
   $("chat-view").classList.add("hidden");
   $("chat-placeholder").classList.remove("hidden");
   document.querySelector(".app").classList.remove("chat-open");
@@ -1777,7 +1908,11 @@ function openProfile() {
   save.textContent = "Сохранить";
 
   // Смена пароля (только для входа по email)
-  var passSection = null, curPass = null, newPass = null, passBtn = null;
+  // Смена пароля (только для входа по email).
+  // Ошибки показываем КРАСНОЙ СТРОКОЙ внутри формы, а не тостом (тост
+  // исчезает и легко остаётся незамеченным), плюс клиентские проверки
+  // до обращения к серверу: заполненность, длина, совпадение повтора.
+  var passSection = null, curPass = null, newPass = null, newPass2 = null, passErr = null, passBtn = null;
   if (state.user.email) {
     passSection = document.createElement("div");
     passSection.className = "profile-pass";
@@ -1794,13 +1929,24 @@ function openProfile() {
     newPass.className = "input";
     newPass.placeholder = "Новый пароль (мин. 6 символов)";
     newPass.autocomplete = "new-password";
+    newPass2 = document.createElement("input");
+    newPass2.type = "password";
+    newPass2.className = "input";
+    newPass2.placeholder = "Повторите новый пароль";
+    newPass2.autocomplete = "new-password";
+    passErr = document.createElement("div");
+    passErr.className = "profile-pass-error";
     passBtn = document.createElement("button");
     passBtn.className = "btn-secondary";
     passBtn.textContent = "Изменить пароль";
+    var passFail = function (msg) { passErr.textContent = msg; };
     passBtn.addEventListener("click", function () {
-      var cur = curPass.value, nw = newPass.value;
-      if (nw.length < 6) { toast("Новый пароль: минимум 6 символов"); return; }
-      if (nw === cur) { toast("Новый пароль совпадает с текущим"); return; }
+      passErr.textContent = "";
+      var cur = curPass.value, nw = newPass.value, nw2 = newPass2.value;
+      if (!cur) { passFail("Введите текущий пароль"); curPass.focus(); return; }
+      if (nw.length < 6) { passFail("Новый пароль: минимум 6 символов"); newPass.focus(); return; }
+      if (nw === cur) { passFail("Новый пароль совпадает с текущим"); return; }
+      if (nw2 !== nw) { passFail("Пароли не совпадают — проверьте повтор"); newPass2.focus(); return; }
       passBtn.disabled = true;
       passBtn.textContent = "Меняем…";
       var user = firebase.auth().currentUser;
@@ -1809,14 +1955,16 @@ function openProfile() {
         .then(function () { return user.updatePassword(nw); })
         .then(function () {
           toast("Пароль изменён");
-          curPass.value = ""; newPass.value = "";
+          curPass.value = ""; newPass.value = ""; newPass2.value = "";
         })
-        .catch(function (err) { toast(authErrorText(err)); })
+        .catch(function (err) { passFail(authErrorText(err)); })
         .then(function () { passBtn.disabled = false; passBtn.textContent = "Изменить пароль"; });
     });
     passSection.appendChild(passHead);
     passSection.appendChild(curPass);
     passSection.appendChild(newPass);
+    passSection.appendChild(newPass2);
+    passSection.appendChild(passErr);
     passSection.appendChild(passBtn);
   }
 
@@ -1907,6 +2055,19 @@ function renderRoomAvatar() {
   av.style.background = colorFor(title);
 }
 
+/* Единый пустой блок для списков: иконка в круге + текст, всё по центру */
+function emptyState(iconName, text) {
+  var wrap = document.createElement("div");
+  wrap.className = "empty-state";
+  var ico = document.createElement("div");
+  ico.className = "empty-ico";
+  ico.innerHTML = icon(iconName);
+  var t = document.createElement("div");
+  t.textContent = text;
+  wrap.appendChild(ico); wrap.appendChild(t);
+  return wrap;
+}
+
 function renderRoomList() {
   var list = $("room-list");
   var filter = $("search-input").value.trim().toLowerCase();
@@ -1929,13 +2090,10 @@ function renderRoomList() {
     return;
   }
   if (!rooms.length) {
-    var empty = document.createElement("div");
-    empty.className = "empty-rooms";
     var emptyText = filter ? "Ничего не найдено"
       : state.roomFilter === "groups" ? "Групп пока нет — нажмите «＋», чтобы создать"
       : "Чатов пока нет. Нажмите «＋» — создадим первый чат.";
-    empty.textContent = emptyText;
-    list.appendChild(empty);
+    list.appendChild(emptyState(filter ? "search" : "chatbig", emptyText));
     return;
   }
   rooms.forEach(function (r) {
@@ -2029,18 +2187,16 @@ function renderDmUserList(list, filter) {
     return (state.users[a].nickname || "").localeCompare(state.users[b].nickname || "", "ru");
   });
   if (!uids.length) {
-    var empty = document.createElement("div");
-    empty.className = "empty-rooms";
-    empty.textContent = filter ? "Никого не найдено"
-      : "Пока нет других пользователей — они появятся здесь после регистрации.";
-    list.appendChild(empty);
+    list.appendChild(emptyState(filter ? "search" : "chatbig", filter ? "Никого не найдено"
+      : "Пока нет других пользователей — они появятся здесь после регистрации."));
     return;
   }
   uids.forEach(function (uid) {
     var u = state.users[uid];
     var item = document.createElement("div");
-    item.className = "room-item dm-user" + (state.room && state.room.dm &&
-      state.room.dm.indexOf(uid) !== -1 ? " active" : "");
+    // state.room хранит только {id, name} — dm берём из currentRoom()
+    var curDm = currentRoom() && currentRoom().dm;
+    item.className = "room-item dm-user" + (curDm && curDm.indexOf(uid) !== -1 ? " active" : "");
     var av = document.createElement("div");
     av.className = "avatar";
     paintAvatar(av, u);
@@ -2161,10 +2317,13 @@ function sendMessageData(data) {
 // в том же batch должен уложиться в meta/app.maxUserMb).
 function commitMessage(ref, data) {
   if (data.mediaData && state.me && state.me.role !== "admin") {
+    // в квоте считаем mediaData + voiceData (голосовое при фото) — ровно
+    // столько же правила требуют в mediaQuotaOk, иначе batch отклоняется
+    var inc = String(data.mediaData).length + (data.voiceData ? String(data.voiceData).length : 0);
     var batch = state.fb.db.batch();
     batch.set(ref, data);
     batch.update(state.fb.db.collection("users").doc(state.user.uid), {
-      mediaBytes: firebase.firestore.FieldValue.increment(String(data.mediaData).length)
+      mediaBytes: firebase.firestore.FieldValue.increment(inc)
     });
     return batch.commit();
   }
@@ -2175,10 +2334,27 @@ function sendText() {
   if (!state.room) return;
   var input = $("msg-input");
   var text = input.value.trim();
-  if (!text) return;
+  var p = state.pending;
+  if (!text && !p) return;
+  // правка текста приоритетнее: вложение, если было, остаётся в стейджинге
+  if (state.editingId) {
+    if (text) { saveEditFromComposer(); return; }
+    resetCompose();
+    clearDraft();
+  }
+  if (p) {
+    // вложение/голосовое + подпись из поля ввода
+    if (text.length > 4000) text = text.slice(0, 4000);
+    input.value = "";
+    autoGrow(input);
+    resetCompose();
+    clearTyping();
+    clearDraft();
+    sendPending(text);
+    return;
+  }
   if (!canSendNow()) return;
   if (text.length > 4000) text = text.slice(0, 4000);
-  if (state.editingId) { saveEditFromComposer(); return; }   // правка существующего
   var data = { type: "text", text: text };
   if (state.replyTo) {
     data.reTo = state.replyTo.id;
@@ -2189,6 +2365,7 @@ function sendText() {
   autoGrow(input);
   resetCompose();
   clearTyping();
+  clearDraft();
   sendMessageData(data);
 }
 
@@ -2312,8 +2489,11 @@ function mediaQuotaLeft() {
   ]);
 }
 
-function uploadMedia(file, kind, extra) {
-  if (!state.room) return;
+/* Вложения не отправляются сразу: фото/файл и голосовое сначала попадают
+   в стейджинг над полем ввода (как черновик), где их можно послушать,
+   убрать или дополнить; текст из поля ввода становится подписью. */
+function prepareMedia(file, kind) {
+  if (!state.room) return Promise.resolve(null);
 
   var bar = $("upload-bar");
   $("upload-name").textContent = file.name || kind;
@@ -2322,20 +2502,16 @@ function uploadMedia(file, kind, extra) {
   // Фото сжимаем ДО проверки лимита: проверка размера у исходного файла
   // отклоняла любое фото с камеры (> 500 КБ), не доходя до компрессора.
   // Не-картинки (файлы, голосовые) проверяем сразу — их сжать нечем.
-  if (kind !== "image" && file.size > MAX_FILE) {
-    bar.classList.add("hidden");
-    toast("Файл больше 500 КБ — медиа хранится прямо в базе, лимит меньше");
-    return;
-  }
+  var earlyFail = (kind !== "image" && file.size > MAX_FILE);
+  var prepare = earlyFail
+    ? Promise.resolve(null)
+    : ((kind === "image")
+      ? compressImage(file).then(function (b) { return b ? new File([b], "photo.jpg", { type: "image/jpeg" }) : file; })
+      : Promise.resolve(file));
 
-  var prepare = (kind === "image")
-    ? compressImage(file).then(function (b) { return b ? new File([b], "photo.jpg", { type: "image/jpeg" }) : file; })
-    : Promise.resolve(file);
-
-  prepare
+  return prepare
     .then(function (f) {
-      if (f.size > MAX_FILE) {
-        bar.classList.add("hidden");
+      if (f && f.size > MAX_FILE) {
         toast("Даже после сжатия фото больше 500 КБ — попробуйте другое фото");
         return null;
       }
@@ -2344,26 +2520,123 @@ function uploadMedia(file, kind, extra) {
     .then(function (f) { if (!f) return null; return readFileAsDataUrl(f).then(function (d) { return { f: f, d: d }; }); })
     .then(function (r) {
       // Предпроверка лимита хранилища до отправки (сервер проверит ещё раз)
+      if (!r) return null;
       return mediaQuotaLeft().then(function (q) {
         if (q && r.d.length > q.left) {
           toast("Лимит хранилища (" + q.maxMb + " МБ) исчерпан — освободите место или попросите администратора поднять лимит");
           return null;
         }
-        return r;
+        return { kind: kind, dataUrl: r.d, mime: r.f.type || "application/octet-stream", name: r.f.name || kind, size: r.f.size };
       });
     })
-    .then(function (r) {
-      if (!r) return;
-      bar.classList.add("hidden");
-      var data = { type: kind, text: "", mediaData: r.d, mediaMime: r.f.type || "application/octet-stream", fileName: r.f.name || kind, fileSize: r.f.size };
-      if (extra) { Object.keys(extra).forEach(function (k) { data[k] = extra[k]; }); }
-      return sendMessageData(data);
-    })
-    .then(function () { if (state.room) saveTextToRoom({ uid: state.user.uid, type: kind, fileName: file.name }); })
     .catch(function (err) {
-      bar.classList.add("hidden");
       toast("Ошибка загрузки: " + ((err && err.message) || ""));
+      return null;
+    })
+    .then(function (res) {
+      bar.classList.add("hidden");
+      return res;
     });
+}
+
+function stageMedia(file, kind) {
+  prepareMedia(file, kind).then(function (p) {
+    if (!p) return;
+    if (!state.pending) state.pending = { media: null, voice: null };
+    state.pending.media = p;
+    renderPending();
+  });
+}
+
+/* Панель стейджинга над полем ввода: превью вложения (миниатюра фото /
+   карточка файла) и/или голосовое с плеером для переслушивания. */
+function renderPending() {
+  var bar = $("pending-bar");
+  if (!bar) return;
+  var p = state.pending;
+  if (!p || (!p.media && !p.voice)) {
+    state.pending = null;
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    var inp0 = $("msg-input");
+    if (inp0) inp0.placeholder = "Сообщение";
+    return;
+  }
+  bar.innerHTML = "";
+  var inp = $("msg-input");
+  if (inp) inp.placeholder = "Добавьте подпись…";
+
+  if (p.media) {
+    var part = document.createElement("div");
+    part.className = "pending-part";
+    if (p.media.kind === "image") {
+      var th = document.createElement("img");
+      th.className = "pending-thumb";
+      th.src = p.media.dataUrl;
+      th.alt = "фото";
+      part.appendChild(th);
+    } else {
+      var fc = document.createElement("div");
+      fc.className = "pending-file";
+      fc.innerHTML = icon("file");
+      var fn = document.createElement("span");
+      fn.className = "pending-file-name";
+      fn.textContent = p.media.name;
+      fc.appendChild(fn);
+      part.appendChild(fc);
+    }
+    var xm = document.createElement("button");
+    xm.type = "button";
+    xm.className = "icon-btn sm";
+    xm.title = "Убрать вложение";
+    xm.innerHTML = icon("x");
+    xm.addEventListener("click", function () {
+      state.pending.media = null;
+      renderPending();
+    });
+    part.appendChild(xm);
+    bar.appendChild(part);
+  }
+
+  if (p.voice) {
+    var vp = document.createElement("div");
+    vp.className = "pending-part pending-voice";
+    var lbl = document.createElement("span");
+    lbl.className = "pending-voice-label";
+    lbl.innerHTML = icon("mic");
+    vp.appendChild(lbl);
+    vp.appendChild(makeVoicePlayer(p.voice.dataUrl, p.voice.dur));
+    var xv = document.createElement("button");
+    xv.type = "button";
+    xv.className = "icon-btn sm";
+    xv.title = "Убрать голосовое";
+    xv.innerHTML = icon("x");
+    xv.addEventListener("click", function () {
+      state.pending.voice = null;
+      renderPending();
+    });
+    vp.appendChild(xv);
+    bar.appendChild(vp);
+  }
+  bar.classList.remove("hidden");
+}
+
+/* Отправка стейджинга: вложение (+ голосовое) + подпись из поля ввода */
+function sendPending(caption) {
+  var p = state.pending;
+  if (!p || (!p.media && !p.voice)) return;
+  var data;
+  if (p.media) {
+    data = { type: p.media.kind, text: caption, mediaData: p.media.dataUrl, mediaMime: p.media.mime, fileName: p.media.name, fileSize: p.media.size };
+    // фото + голосовое одним сообщением: плеер рисуется под снимком
+    if (p.voice) { data.voiceData = p.voice.dataUrl; data.voiceDur = p.voice.dur; }
+  } else {
+    // одиночное голосовое: как раньше — mediaData + duration
+    data = { type: "voice", text: caption, mediaData: p.voice.dataUrl, mediaMime: "audio/webm", fileName: "voice-" + fmtDur(p.voice.dur) + ".webm", duration: p.voice.dur };
+  }
+  state.pending = null;
+  renderPending();
+  sendMessageData(data);
 }
 
 /* ---------------- Голосовые ---------------- */
@@ -2381,14 +2654,22 @@ function startRecording() {
         clearInterval(state.recTimer);
         $("rec-bar").classList.add("hidden");
         var dur = Math.round((Date.now() - state.recStarted) / 1000);
+        var recRoomId = state.recRoomId;
         if (!state.recCancelled && state.recChunks.length) {
           var blob = new Blob(state.recChunks, { type: state.mediaRecorder.mimeType || "audio/webm" });
           var file = new File([blob], "voice-" + fmtDur(dur) + ".webm", { type: blob.type });
-          uploadMedia(file, "voice", { duration: dur });
+          // Голосовое не уходит сразу: сначала переслушивание в стейджинге
+          readFileAsDataUrl(file).then(function (d) {
+            if (!state.room || state.room.id !== recRoomId) return; // ушли из чата во время записи
+            if (!state.pending) state.pending = { media: null, voice: null };
+            state.pending.voice = { dataUrl: d, dur: dur };
+            renderPending();
+          });
         }
         state.recCancelled = false;
       };
       state.recStarted = Date.now();
+      state.recRoomId = state.room ? state.room.id : null;
       state.mediaRecorder.start();
       $("rec-bar").classList.remove("hidden");
       $("rec-time").textContent = "0:00";
@@ -2406,6 +2687,8 @@ function stopRecording(cancel) {
 /* ---------------- Ответ и редактирование (панель над полем ввода, как в Telegram) ---------------- */
 function quoteTextOf(m) {
   if (m.type === "text") return String(m.text || "").slice(0, 140);
+  // у медиа с подписью в цитате показываем подпись, иначе — тип вложения
+  if (m.text) return String(m.text).slice(0, 140);
   return { image: "📷 Фото", voice: "🎙 Голосовое сообщение", file: "📎 " + (m.fileName || "Файл"), video: "🎬 Видео" }[m.type] || "Сообщение";
 }
 function resetCompose() {
@@ -2413,6 +2696,24 @@ function resetCompose() {
   state.replyTo = null;
   var bar = $("compose-bar");
   if (bar) bar.classList.add("hidden");
+}
+
+/* ---------------- Черновики по чатам ----------------
+   Недописанный текст сохраняется в localStorage и возвращается,
+   когда пользователь вернулся в чат. */
+function draftKey(roomId) { return "mg-draft-" + roomId; }
+function saveDraft() {
+  if (!state.room || state.editingId) return; // во время правки поле занято старым текстом
+  try { localStorage.setItem(draftKey(state.room.id), $("msg-input").value); } catch (e) {}
+}
+function clearDraft(roomId) {
+  try { localStorage.removeItem(draftKey(roomId || (state.room && state.room.id))); } catch (e) {}
+}
+function restoreDraft(roomId) {
+  var d = "";
+  try { d = localStorage.getItem(draftKey(roomId)) || ""; } catch (e) {}
+  $("msg-input").value = d;
+  autoGrow($("msg-input"));
 }
 function showComposeBar(kind, m) {
   var bar = $("compose-bar");
@@ -2433,8 +2734,7 @@ function cancelCompose() {
   var wasEdit = !!state.editingId;
   resetCompose();
   if (wasEdit) {
-    $("msg-input").value = "";
-    autoGrow($("msg-input"));
+    restoreDraft(state.room ? state.room.id : "");
     // строка правки рендерилась без «⋯»/меню — вернуть инструменты сразу,
     // не дожидаясь следующего снапшота (иначе действие с ней недоступно)
     renderMessages();
@@ -2576,8 +2876,138 @@ function deleteMsg(id) {
     .delete()
     .catch(function (err) { toast("Не удалось удалить: " + (err && err.message)); });
 }
+
+/* ---------------- Пересылка сообщения в другой чат ---------------- */
+// Копия сообщения уходит в выбранный чат от имени пересылающего;
+// в пузыре — строка «Переслано от <автор>» (ник денормализован в fwNick).
+function askForward(m) {
+  var targets = state.rooms.filter(function (r) { return !state.room || r.id !== state.room.id; });
+  var backdrop = document.createElement("div");
+  backdrop.className = "confirm-backdrop";
+  var card = document.createElement("div");
+  card.className = "confirm-card";
+
+  var title = document.createElement("h3");
+  title.className = "confirm-title";
+  title.textContent = "Переслать в…";
+
+  var close = function () { document.removeEventListener("keydown", onKey); backdrop.remove(); };
+  var onKey = function (e) { if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+
+  if (!targets.length) {
+    var text = document.createElement("p");
+    text.className = "confirm-text muted";
+    text.textContent = "Нет других чатов — можно переслать кому-то лично ниже.";
+    card.appendChild(title);
+  } else {
+    // свежий превью-текст важнее порядка списка: сортируем по последней активности
+    targets.sort(function (a, b) { return (b.lastTs || 0) - (a.lastTs || 0); });
+    var list = document.createElement("div");
+    list.className = "who-list";
+    targets.forEach(function (r) {
+      var row = document.createElement("button");
+      row.type = "button";
+      row.className = "who-row";
+      var av = document.createElement("div");
+      av.className = "avatar room";
+      var rTitle0 = roomTitle(r);
+      av.textContent = r.dm ? "@" : "#";
+      av.style.background = colorFor(rTitle0);
+      var nm = document.createElement("div");
+      nm.className = "who-nick";
+      nm.textContent = roomTitle(r);
+      row.appendChild(av); row.appendChild(nm);
+      row.addEventListener("click", function () { close(); forwardTo(r, m); });
+      list.appendChild(row);
+    });
+    card.appendChild(title); card.appendChild(list);
+  }
+
+  // «Переслать лично»: все пользователи, кроме себя — клик создаст (или
+  // откроет) личный диалог и отправит сообщение туда
+  var others = Object.keys(state.users).filter(function (uid) { return uid !== state.user.uid; });
+  if (others.length) {
+    var sepTitle = document.createElement("div");
+    sepTitle.className = "fw-users-sep";
+    sepTitle.textContent = "Или лично:";
+    card.appendChild(sepTitle);
+    var ulist = document.createElement("div");
+    ulist.className = "who-list";
+    others.sort(function (a, b) {
+      var na = (state.users[a].nickname || "").toLowerCase();
+      var nb = (state.users[b].nickname || "").toLowerCase();
+      return na < nb ? -1 : na > nb ? 1 : 0;
+    }).forEach(function (uid) {
+      var u = state.users[uid];
+      var row = document.createElement("button");
+      row.type = "button";
+      row.className = "who-row";
+      var av = document.createElement("div");
+      av.className = "avatar";
+      paintAvatar(av, u);
+      var nm = document.createElement("div");
+      nm.className = "who-nick";
+      nm.textContent = u.nickname || "?";
+      row.appendChild(av); row.appendChild(nm);
+      row.addEventListener("click", function () {
+        close();
+        ensureDm(uid).then(function (dmr) { forwardTo(dmr, m, dmr.title); });
+      });
+      ulist.appendChild(row);
+    });
+    card.appendChild(ulist);
+  }
+  if (!targets.length && !others.length) {
+    var empty = document.createElement("p");
+    empty.className = "confirm-text muted";
+    empty.textContent = "Нет ни чатов, ни других пользователей для пересылки.";
+    card.appendChild(empty);
+  }
+
+  var cancel = document.createElement("button");
+  cancel.className = "btn-secondary";
+  cancel.textContent = "Отмена";
+  cancel.addEventListener("click", function () { close(); });
+  card.appendChild(cancel);
+
+  backdrop.appendChild(card);
+  backdrop.addEventListener("click", function (e) { if (e.target === backdrop) close(); });
+  document.body.appendChild(backdrop);
+}
+
+function forwardTo(r, m, titleOverride) {
+  var data = { type: m.type, text: m.text || "", fwNick: String(m.nick || "?").slice(0, 32) };
+  // правила требуют uid == request.auth.uid и валидный nick — как у обычной отправки
+  data.uid = state.user.uid;
+  data.nick = state.me.nickname;
+  data.createdAt = firebase.firestore.FieldValue.serverTimestamp();
+  if (m.mediaData) {
+    data.mediaData = m.mediaData;
+    data.mediaMime = m.mediaMime;
+    data.fileName = m.fileName;
+    data.fileSize = m.fileSize;
+    if (m.duration) data.duration = m.duration;
+    if (m.voiceData) { data.voiceData = m.voiceData; data.voiceDur = m.voiceDur; }
+  }
+  var ref = state.fb.db.collection("rooms").doc(r.id).collection("messages").doc();
+  commitMessage(ref, data)
+    .then(function () {
+      // превью целевой комнаты (мы в ней не открыты — saveTextToRoom не подойдёт)
+      state.fb.db.collection("rooms").doc(r.id).set({
+        lastTs: firebase.firestore.FieldValue.serverTimestamp(),
+        lastText: previewText({ uid: state.user.uid, type: data.type, text: data.text, fileName: data.fileName }),
+        lastUid: state.user.uid
+      }, { merge: true });
+      toast("Переслано в «" + (titleOverride || roomTitle(r)) + "»");
+    })
+    .catch(function (err) {
+      toast("Не удалось переслать: " + ((err && err.message) || ""));
+    });
+}
 function canEditMsg(m) {
-  return m.uid === state.user.uid && m.type === "text";
+  // пересланные сообщения (fwNick) не редактируются — это чужой текст
+  return m.uid === state.user.uid && m.type === "text" && !m.fwNick;
 }
 function canDeleteMsg(m) {
   return m.uid === state.user.uid || isMod();
@@ -2595,6 +3025,15 @@ function renderMessages() {
   box.innerHTML = "";
   var lastDay = null, lastUid = null;
 
+  // Разделитель «Непрочитанные сообщения» — перед первым чужим сообщением
+  // новее базлайна state.unreadSince (серверные времена с обеих сторон — не
+  // зависит от расхождения часов клиент/сервер). Показываем только когда
+  // пользователь НЕ у низа (у низа всё прочитано — иначе разделитель мигал
+  // бы зря); как только докрутил до низа — базлайн обновлён, разделитель
+  // исчезает на следующей перерисовке.
+  var myReadTs = state.unreadSince || 0;
+  var unreadDrawn = false;
+
   // Кнопка подгрузки истории — только когда живое окно заполнено до предела
   // (есть что догружать) и история ещё не кончилась
   if (state.msgOrder.length >= MSGS_WINDOW && !state.msgsEnd) {
@@ -2609,7 +3048,9 @@ function renderMessages() {
 
   state.msgOrder.forEach(function (id) {
     var m = state.msgs[id];
-    var ts = m.createdAt ? m.createdAt.toMillis() : 0;
+    // Неподтверждённое сообщение (latency compensation, createdAt=null) —
+    // всегда самое свежее и точно «сегодня»: иначе разделитель дня рисует «1 января»
+    var ts = m.createdAt ? m.createdAt.toMillis() : Date.now();
     var day = fmtDay(ts);
 
     if (day !== lastDay) {
@@ -2621,18 +3062,29 @@ function renderMessages() {
     }
 
     var mine = m.uid === state.user.uid;
+
+    if (!unreadDrawn && !wasNearBottom && !mine && ts > myReadTs) {
+      var udiv = document.createElement("div");
+      udiv.className = "unread-divider";
+      udiv.textContent = "Непрочитанные сообщения";
+      box.appendChild(udiv);
+      unreadDrawn = true;
+    }
     var user = state.users[m.uid] || {};
     var row = document.createElement("div");
     row.className = "msg-row " + (mine ? "out" : "in") + (m.uid !== lastUid ? " first" : "");
     row.setAttribute("data-msg-id", id);
 
-    // Аватар слева для чужих сообщений (фото из профиля, если есть)
+    // Аватар слева для чужих сообщений (фото из профиля, если есть).
+    // Клик — карточка профиля (фото крупно, статус, «Написать»)
     if (!mine) {
       var avWrap = document.createElement("div");
       avWrap.className = "msg-avatar";
       var av = document.createElement("div");
       av.className = "avatar";
+      av.title = "Профиль";
       paintAvatar(av, state.users[m.uid] || { nickname: m.nick });
+      av.addEventListener("click", function () { openProfileCard(m.uid); });
       avWrap.appendChild(av);
       row.appendChild(avWrap);
     }
@@ -2649,6 +3101,14 @@ function renderMessages() {
       author.style.color = solidFor(m.nick);
       author.textContent = m.nick || "?";
       bubble.appendChild(author);
+    }
+
+    // Пересланное сообщение: кто автор оригинала
+    if (m.fwNick) {
+      var fw = document.createElement("div");
+      fw.className = "fw-from";
+      fw.textContent = "Переслано от " + m.fwNick;
+      bubble.appendChild(fw);
     }
 
     // Цитата сообщения, на которое отвечали (клик — прокрутка к оригиналу)
@@ -2686,6 +3146,9 @@ function renderMessages() {
       img.alt = m.fileName || "фото";
       img.loading = "lazy";
       bubble.appendChild(img);
+      // фото + голосовое одним сообщением: плеер под снимком
+      if (m.voiceData) bubble.appendChild(makeVoicePlayer(m.voiceData, m.voiceDur));
+      if (m.text) bubble.appendChild(makeCaption(m.text));
       appendMeta(bubble, m, ts);
     } else if (m.type === "video") {
       var vid = document.createElement("video");
@@ -2693,9 +3156,11 @@ function renderMessages() {
       vid.controls = true;
       vid.preload = "metadata";
       bubble.appendChild(vid);
+      if (m.text) bubble.appendChild(makeCaption(m.text));
       appendMeta(bubble, m, ts);
     } else if (m.type === "voice") {
       bubble.appendChild(makeVoicePlayer(m.mediaData, m.duration));
+      if (m.text) bubble.appendChild(makeCaption(m.text));
       appendMeta(bubble, m, ts);
     } else if (m.type === "file") {
       var fc = document.createElement("div");
@@ -2717,6 +3182,7 @@ function renderMessages() {
       a.innerHTML = icon("download");
       fc.appendChild(finfo); fc.appendChild(a);
       bubble.appendChild(fc);
+      if (m.text) bubble.appendChild(makeCaption(m.text));
       appendMeta(bubble, m, ts);
     }
 
@@ -2737,6 +3203,11 @@ function renderMessages() {
         miRep.innerHTML = icon("reply") + '<span class="icon-label">Ответить</span>';
         miRep.addEventListener("click", function () { menu.classList.add("hidden"); startReply(id); });
         menu.appendChild(miRep);
+        var miFw = document.createElement("button");
+        miFw.className = "menu-item";
+        miFw.innerHTML = icon("forward") + '<span class="icon-label">Переслать</span>';
+        miFw.addEventListener("click", function () { menu.classList.add("hidden"); askForward(m); });
+        menu.appendChild(miFw);
       }
       if (canEditMsg(m)) {
         var miEdit = document.createElement("button");
@@ -3200,7 +3671,9 @@ function renderAdminList() {
     // Роли меняет только админ
     if (isAdmin() && !isSelf) {
       row.appendChild(makeDropdown(
-        [{ v: "user", t: "Пользователь" }, { v: "moderator", t: "Модератор" }, { v: "admin", t: "Администратор" }],
+        // Роль «модератор» убрана: остаются пользователь и администратор
+        // (серверные правила не менялись — старые модераторы сохраняют права)
+        [{ v: "user", t: "Пользователь" }, { v: "admin", t: "Администратор" }],
         u.role || "user",
         function (v) {
           state.fb.db.collection("users").doc(u.__id).update({ role: v })
@@ -3500,15 +3973,52 @@ function initUI() {
     if (e.key === "Escape") cancelCompose();   // выйти из ответа/правки
   });
   $("compose-cancel-btn").addEventListener("click", cancelCompose);
-  $("msg-input").addEventListener("input", function () { autoGrow(this); notifyTyping(); });
+  $("msg-input").addEventListener("input", function () { autoGrow(this); notifyTyping(); saveDraft(); });
+  // Вставка фото из буфера (Ctrl+V скриншота) — сразу в стейджинг вложений
+  $("msg-input").addEventListener("paste", function (e) {
+    var items = (e.clipboardData || {}).items;
+    if (!items) return;
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].type && items[i].type.indexOf("image/") === 0) {
+        var f = items[i].getAsFile();
+        if (f) {
+          e.preventDefault();
+          if (!f.name) f = new File([f], "clipboard." + (f.type.split("/")[1] || "png"), { type: f.type });
+          stageMedia(f, "image");
+        }
+        return;
+      }
+    }
+  });
   // Кнопка «вниз» — видна, когда прокрутили вверх от конца чата
-  $("messages").addEventListener("scroll", function () { updateScrollDownBtn(); }, { passive: true });
+  $("messages").addEventListener("scroll", function () {
+    updateScrollDownBtn();
+    // у низа всё прочитано — обновить и серверный базлайн «непрочитанных»,
+    // иначе уже увиденные сообщения при следующем подъёме получат разделитель.
+    // Пустой/короткий бокс игнорируем: scroll-событие при перестройке
+    // (innerHTML="") сработает на пустом боксе и ложно обнулит базлайн
+    if (state.room) {
+      var box = $("messages");
+      if (box.scrollHeight - box.clientHeight > 0 &&
+        box.scrollHeight - box.scrollTop - box.clientHeight < 120) {
+        markRoomRead(state.room.id);
+        state.unreadSince = newestMsgTs();
+      }
+    }
+  }, { passive: true });
   $("scroll-down-btn").addEventListener("click", function () {
     var box = $("messages");
     // мгновенный переход: плавный скролл браузер отменяет при первой же
     // программной перерисовке (снапшот прочтений), и кнопка не пряталась
     box.scrollTop = box.scrollHeight;
-    if (state.room) markRoomRead(state.room.id);
+    if (state.room) { markRoomRead(state.room.id); state.unreadSince = newestMsgTs(); }
+  });
+  // Аватар в шапке личного диалога — карточка профиля собеседника
+  $("chat-avatar").addEventListener("click", function () {
+    var r = currentRoom();
+    if (r && r.dm && r.dm.length === 2) {
+      openProfileCard(r.dm[0] === state.user.uid ? r.dm[1] : r.dm[0]);
+    }
   });
 
   // Вложения
@@ -3522,8 +4032,8 @@ function initUI() {
   });
   qs('[data-attach="image"]').addEventListener("click", function () { $("file-image").click(); $("attach-menu").classList.add("hidden"); });
   qs('[data-attach="file"]').addEventListener("click", function () { $("file-any").click(); $("attach-menu").classList.add("hidden"); });
-  $("file-image").addEventListener("change", function () { if (this.files[0]) uploadMedia(this.files[0], "image"); this.value = ""; });
-  $("file-any").addEventListener("change", function () { if (this.files[0]) uploadMedia(this.files[0], "file"); this.value = ""; });
+  $("file-image").addEventListener("change", function () { if (this.files[0]) stageMedia(this.files[0], "image"); this.value = ""; });
+  $("file-any").addEventListener("change", function () { if (this.files[0]) stageMedia(this.files[0], "file"); this.value = ""; });
 
   // Голосовые
   $("mic-btn").addEventListener("click", startRecording);
