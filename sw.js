@@ -3,7 +3,7 @@
    данные — Firestore, он кешируется сам (enableIndexedDbPersistence).
    При изменении статики поднимите версию CACHE — иначе клиенты останутся
    со старыми css/js. */
-var CACHE = "minichat-v13";
+var CACHE = "minichat-v15";
 var PRECACHE = [
   "./",
   "./index.html",

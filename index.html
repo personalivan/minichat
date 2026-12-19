@@ -46,6 +46,15 @@
     </div>
   </div>
 
+  <!-- ======== Экран загрузки (пока определяем вход) ======== -->
+  <div id="splash-screen" class="screen hidden">
+    <div class="brand-row">
+      <div class="logo-badge" data-icon="logo"></div>
+      <h1>MiniChat</h1>
+    </div>
+    <div class="spinner big" data-icon="spinner"></div>
+  </div>
+
   <!-- ======== Экран входа / регистрации ======== -->
   <div id="auth-screen" class="screen hidden">
     <div class="card auth-card">
@@ -150,6 +159,7 @@
               <div id="chat-sub" class="chat-sub"></div>
             </div>
             <span id="typing-status" class="typing-status hidden"></span>
+            <button id="msg-search-btn" class="icon-btn sm" title="Поиск по чату" data-icon="search"></button>
             <button id="rename-btn" class="icon-btn sm rename-btn" title="Переименовать чат" data-icon="edit"></button>
             <div id="invite-wrap" class="attach-wrap">
               <button id="invite-btn" class="icon-btn sm" title="Участники чата" data-icon="userplus"></button>
@@ -158,6 +168,16 @@
             <div class="flex-spacer"></div>
             <div id="chat-actions"></div>
           </header>
+
+          <div id="msg-search" class="msg-search hidden">
+            <div class="msg-search-bar">
+              <span class="msg-search-icon" data-icon="search"></span>
+              <input id="msg-search-input" class="input" type="text" placeholder="Поиск по сообщениям…" autocomplete="off">
+              <span id="msg-search-count" class="msg-search-count muted"></span>
+              <button id="msg-search-close" class="icon-btn sm" title="Закрыть поиск" data-icon="x"></button>
+            </div>
+            <div id="msg-search-results" class="msg-search-results"></div>
+          </div>
 
           <div id="messages" class="messages"></div>
 
@@ -209,10 +229,18 @@
     </header>
     <div class="admin-tabs">
       <button id="admin-tab-users" class="admin-tab active" type="button">Пользователи</button>
+      <button id="admin-tab-stats" class="admin-tab" type="button">Статистика</button>
       <button id="admin-tab-storage" class="admin-tab" type="button">Хранилище</button>
       <button id="admin-tab-settings" class="admin-tab" type="button">Настройки</button>
     </div>
     <div id="admin-list" class="admin-list"></div>
+
+    <div id="admin-stats" class="admin-stats hidden">
+      <header class="admin-subhead">
+        <h3>Активность</h3>
+      </header>
+      <div id="admin-stats-body" class="muted">Считаю…</div>
+    </div>
 
     <div id="admin-storage" class="admin-storage hidden">
       <header class="admin-subhead">

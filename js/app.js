@@ -46,6 +46,61 @@ function fmtDur(sec) {
   sec = Math.max(0, Math.round(sec));
   return Math.floor(sec / 60) + ":" + ("0" + (sec % 60)).slice(-2);
 }
+
+/* Плеер голосового сообщения: кнопка play/пауза + перемотка по дорожке
+   (нативный <audio controls> на iPhone открывается системным плеером
+   на весь экран и не даёт нормальной перемотки) */
+function makeVoicePlayer(src, duration) {
+  var wrap = document.createElement("div");
+  wrap.className = "voice-player";
+  var btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "icon-btn sm voice-btn";
+  btn.innerHTML = icon("play");
+  var track = document.createElement("div");
+  track.className = "voice-track";
+  var fill = document.createElement("div");
+  fill.className = "voice-fill";
+  fill.style.width = "0%";
+  track.appendChild(fill);
+  var time = document.createElement("span");
+  time.className = "voice-time";
+  time.textContent = fmtDur(duration || 0);
+  wrap.appendChild(btn); wrap.appendChild(track); wrap.appendChild(time);
+
+  var audio = new Audio(src);
+  audio.preload = "metadata";
+  wrap._audio = audio;   // ссылка для тестов (audio не в DOM)
+  var dur = duration || 0;
+  audio.addEventListener("loadedmetadata", function () {
+    if (isFinite(audio.duration) && audio.duration > 0) {
+      dur = audio.duration;
+      if (!audio.currentTime) time.textContent = fmtDur(dur);
+    }
+  });
+  btn.addEventListener("click", function (e) {
+    e.stopPropagation();
+    if (audio.paused) { audio.play(); btn.innerHTML = icon("pause"); }
+    else { audio.pause(); btn.innerHTML = icon("play"); }
+  });
+  audio.addEventListener("timeupdate", function () {
+    fill.style.width = (dur ? Math.min(100, (audio.currentTime / dur) * 100) : 0) + "%";
+    time.textContent = fmtDur(audio.currentTime) + " / " + fmtDur(dur);
+  });
+  audio.addEventListener("ended", function () {
+    btn.innerHTML = icon("play");
+    fill.style.width = "0%";
+    time.textContent = fmtDur(dur);
+  });
+  track.addEventListener("click", function (e) {
+    e.stopPropagation();
+    var r = track.getBoundingClientRect();
+    if (!dur || !r.width) return;
+    var pct = (e.clientX - r.left) / r.width;
+    audio.currentTime = Math.max(0, Math.min(dur - 0.05, pct * dur));
+  });
+  return wrap;
+}
 function fmtTime(ts) {
   if (!ts) return "";
   var d = new Date(ts);
@@ -98,7 +153,9 @@ var ICONS = {
   chevrondown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
   reply: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>',
   music: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
-  chevdown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>'
+  chevdown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
+  play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 3l14 9-14 9V3z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="3" width="5" height="18" rx="1"/><rect x="14" y="3" width="5" height="18" rx="1"/></svg>'
 };
 function icon(name) { return ICONS[name] || ""; }
 var iconSeq = 0;
@@ -278,7 +335,7 @@ function initFirebase() {
 
 /* ---------------- Показ экранов ---------------- */
 function showScreen(name) {
-  ["setup-screen", "auth-screen", "app", "blocked-screen"].forEach(function (id) {
+  ["setup-screen", "splash-screen", "auth-screen", "app", "blocked-screen"].forEach(function (id) {
     $(id).classList.add("hidden");
   });
   $(name).classList.remove("hidden");
@@ -621,12 +678,17 @@ function subscribeRooms() {
       }
       if (state.pendingJoin) tryJoinFromLink();
 
-      // Вкладка «Хранилище» админки обновляется сама, пока открыта
-      // (пересчёт дорогой — читает все комнаты и сообщения, поэтому с паузой)
+      // Вкладки «Хранилище»/«Статистика» админки обновляются сами, пока
+      // открыты (пересчёт дорогой — читает все комнаты, поэтому с паузой)
       if (!$("admin-panel").classList.contains("hidden") &&
           !$("admin-storage").classList.contains("hidden")) {
         clearTimeout(state.storageTimer);
         state.storageTimer = setTimeout(renderAdminStorage, 1500);
+      }
+      if (!$("admin-panel").classList.contains("hidden") &&
+          !$("admin-stats").classList.contains("hidden")) {
+        clearTimeout(state.statsTimer);
+        state.statsTimer = setTimeout(renderAdminStats, 1500);
       }
     }, function (err) { console.warn("rooms:", err.message); });
 }
@@ -661,6 +723,8 @@ function openRoom(name, forceId, opts) {
       state.msgsEnd = false;
       state.oldIds = {};
       state._loadingOlder = false;
+      state._searchCache = null;   // кеш поиска — только на комнату
+      closeMsgSearch();
       resetCompose();
       $("msg-input").value = "";
       autoGrow($("msg-input"));
@@ -1222,6 +1286,8 @@ function leaveRoom() {
   state.room = null;
   state.msgsEnd = true;
   state.outbox = [];
+  state._searchCache = null;
+  closeMsgSearch();
   resetCompose();
   $("chat-view").classList.add("hidden");
   $("chat-placeholder").classList.remove("hidden");
@@ -2185,6 +2251,7 @@ function readFileAsDataUrl(file) {
 var IMG_MAX_SIDE = 1280;
 var IMG_TARGET_BYTES = 250 * 1024;
 var IMG_MIN_QUALITY = [0.75, 0.6, 0.45, 0.35, 0.28];
+var IMG_MIN_SIDE = 480;   // ниже не уменьшаем — фото должно остаться читаемым
 function drawScaled(img, maxSide) {
   var k = Math.min(1, maxSide / Math.max(img.width, img.height));
   var canvas = document.createElement("canvas");
@@ -2201,21 +2268,27 @@ function compressImage(file) {
       URL.revokeObjectURL(url);
       // Совсем маленькие картинки оставляем как есть
       if (file.size <= 80 * 1024 && img.width <= IMG_MAX_SIDE && img.height <= IMG_MAX_SIDE) { resolve(null); return; }
+      // Цель — качество (250 КБ). Если не вышло — уменьшаем сторону и жмём
+      // снова, до IMG_MIN_SIDE: ЛЮБОЕ фото должно ужаться в лимит файла
+      // (раньше сторонние фото отклонялись, не доходя до сжатия)
+      var best = null;   // самый маленький blob из всех попыток
       var maxSide = IMG_MAX_SIDE;
       var attempt = function (i) {
-        var canvas = drawScaled(img, maxSide);
-        var q = IMG_MIN_QUALITY[i];
-        canvas.toBlob(function (b) {
-          if (b && (b.size <= IMG_TARGET_BYTES || i === IMG_MIN_QUALITY.length - 1)) {
-            // Оставляем сжатый вариант, только если он действительно меньше
-            resolve(b && b.size < file.size ? b : null);
-          } else if (i === IMG_MIN_QUALITY.length - 1 && maxSide > 640) {
-            maxSide = Math.round(maxSide / 2);   // всё ещё велико — уменьшаем картинку
+        drawScaled(img, maxSide).toBlob(function (b) {
+          if (b && (!best || b.size < best.size)) best = b;
+          if (b && b.size <= IMG_TARGET_BYTES) { finish(); return; }
+          if (i < IMG_MIN_QUALITY.length - 1) { attempt(i + 1); return; }
+          if (maxSide > IMG_MIN_SIDE) {
+            maxSide = Math.max(IMG_MIN_SIDE, Math.round(maxSide / 2));
             attempt(0);
-          } else {
-            attempt(i + 1);
+            return;
           }
-        }, "image/jpeg", q);
+          finish();
+        }, "image/jpeg", IMG_MIN_QUALITY[i]);
+      };
+      var finish = function () {
+        // сжатый вариант берём, только если он действительно меньше оригинала
+        resolve(best && best.size < file.size ? best : null);
       };
       attempt(0);
     };
@@ -2241,18 +2314,34 @@ function mediaQuotaLeft() {
 
 function uploadMedia(file, kind, extra) {
   if (!state.room) return;
-  if (file.size > MAX_FILE) { toast("Файл больше 500 КБ — медиа хранится прямо в базе, лимит меньше"); return; }
 
   var bar = $("upload-bar");
   $("upload-name").textContent = file.name || kind;
   bar.classList.remove("hidden");
+
+  // Фото сжимаем ДО проверки лимита: проверка размера у исходного файла
+  // отклоняла любое фото с камеры (> 500 КБ), не доходя до компрессора.
+  // Не-картинки (файлы, голосовые) проверяем сразу — их сжать нечем.
+  if (kind !== "image" && file.size > MAX_FILE) {
+    bar.classList.add("hidden");
+    toast("Файл больше 500 КБ — медиа хранится прямо в базе, лимит меньше");
+    return;
+  }
 
   var prepare = (kind === "image")
     ? compressImage(file).then(function (b) { return b ? new File([b], "photo.jpg", { type: "image/jpeg" }) : file; })
     : Promise.resolve(file);
 
   prepare
-    .then(function (f) { return readFileAsDataUrl(f).then(function (d) { return { f: f, d: d }; }); })
+    .then(function (f) {
+      if (f.size > MAX_FILE) {
+        bar.classList.add("hidden");
+        toast("Даже после сжатия фото больше 500 КБ — попробуйте другое фото");
+        return null;
+      }
+      return f;
+    })
+    .then(function (f) { if (!f) return null; return readFileAsDataUrl(f).then(function (d) { return { f: f, d: d }; }); })
     .then(function (r) {
       // Предпроверка лимита хранилища до отправки (сервер проверит ещё раз)
       return mediaQuotaLeft().then(function (q) {
@@ -2394,6 +2483,94 @@ function scrollToMsg(id) {
   el.classList.add("msg-flash");
   setTimeout(function () { el.classList.remove("msg-flash"); }, 1100);
 }
+
+/* ---------- Поиск по сообщениям открытого чата ---------- */
+// Читает все сообщения комнаты один раз (кеш до выхода из чата) и фильтрует
+// по подстроке; клик по результату прокручивает к сообщению, если оно
+// загружено в окне истории.
+function openMsgSearch() {
+  $("msg-search").classList.remove("hidden");
+  $("msg-search-count").textContent = "";
+  var inp = $("msg-search-input");
+  inp.value = "";
+  inp.focus();
+}
+function closeMsgSearch() {
+  $("msg-search").classList.add("hidden");
+  $("msg-search-results").innerHTML = "";
+  $("msg-search-count").textContent = "";
+  $("msg-search-input").value = "";
+}
+function ensureSearchCache() {
+  if (state._searchCache && state._searchCache.roomId === state.room.id) {
+    return Promise.resolve(state._searchCache.msgs);
+  }
+  return state.fb.db.collection("rooms").doc(state.room.id)
+    .collection("messages").get()
+    .then(function (snap) {
+      var msgs = [];
+      snap.forEach(function (d) {
+        var m = d.data();
+        m.__id = d.id;
+        msgs.push(m);
+      });
+      msgs.sort(function (a, b) { return (a.createdAt && a.createdAt.toMillis ? a.createdAt.toMillis() : 0) - (b.createdAt && b.createdAt.toMillis ? b.createdAt.toMillis() : 0); });
+      state._searchCache = { roomId: state.room.id, msgs: msgs };
+      return msgs;
+    });
+}
+function doMsgSearch(q) {
+  var low = q.toLowerCase();
+  var countEl = $("msg-search-count");
+  var resEl = $("msg-search-results");
+  resEl.innerHTML = "";
+  if (low.length < 2) { countEl.textContent = ""; return; }
+  ensureSearchCache().then(function (msgs) {
+    if (!state.room || !$("msg-search-input").value) return;
+    var qlow = $("msg-search-input").value.toLowerCase();
+    if (qlow.length < 2) return;
+    var hits = msgs.filter(function (m) {
+      return (m.text && m.text.toLowerCase().indexOf(qlow) !== -1) ||
+             (m.fileName && m.fileName.toLowerCase().indexOf(qlow) !== -1) ||
+             (m.reText && m.reText.toLowerCase().indexOf(qlow) !== -1);
+    });
+    countEl.textContent = hits.length + " из " + msgs.length;
+    hits.slice(-50).forEach(function (m) {
+      var row = document.createElement("div");
+      row.className = "msg-search-row";
+      var u = state.users[m.uid];
+      var head = document.createElement("div");
+      head.className = "msg-search-head";
+      head.textContent = ((u && u.nickname) || "?") + " · " +
+        (m.createdAt && m.createdAt.toMillis ? new Date(m.createdAt.toMillis()).toLocaleString("ru", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "");
+      var body = document.createElement("div");
+      body.className = "msg-search-text";
+      var src = m.text || m.fileName || "";
+      var idx = src.toLowerCase().indexOf(qlow);
+      if (idx !== -1) {
+        var from = Math.max(0, idx - 40), to = Math.min(src.length, idx + qlow.length + 40);
+        body.innerHTML = (from > 0 ? "…" : "") +
+          escapeHtml(src.slice(from, idx)) + "<b>" + escapeHtml(src.slice(idx, idx + qlow.length)) + "</b>" +
+          escapeHtml(src.slice(idx + qlow.length, to)) + (to < src.length ? "…" : "");
+      } else {
+        body.textContent = src;
+      }
+      row.appendChild(head); row.appendChild(body);
+      row.addEventListener("click", function () {
+        closeMsgSearch();
+        if (document.querySelector('[data-msg-id="' + m.__id + '"]')) scrollToMsg(m.__id);
+        else toast("Сообщение в старой истории — нажмите «Показать ещё сообщения» наверху чата");
+      });
+      resEl.appendChild(row);
+    });
+    if (!hits.length) {
+      var empty = document.createElement("div");
+      empty.className = "msg-search-row muted";
+      empty.textContent = "Ничего не найдено";
+      resEl.appendChild(empty);
+    }
+  }).catch(function (err) { countEl.textContent = "Ошибка: " + err.message; });
+}
 function deleteMsg(id) {
   state.fb.db.collection("rooms").doc(state.room.id).collection("messages").doc(id)
     .delete()
@@ -2518,10 +2695,7 @@ function renderMessages() {
       bubble.appendChild(vid);
       appendMeta(bubble, m, ts);
     } else if (m.type === "voice") {
-      var audio = document.createElement("audio");
-      audio.src = m.mediaData;
-      audio.controls = true;
-      bubble.appendChild(audio);
+      bubble.appendChild(makeVoicePlayer(m.mediaData, m.duration));
       appendMeta(bubble, m, ts);
     } else if (m.type === "file") {
       var fc = document.createElement("div");
@@ -2723,14 +2897,19 @@ function appendMeta(bubble, m, ts) {
  * АДМИН-ПАНЕЛЬ: вкладки «Пользователи» / «Хранилище» / «Настройки»
  * ============================================================ */
 function switchAdminTab(tab) {
-  var users = tab === "users", storage = tab === "storage", settings = tab === "settings";
+  var users = tab === "users", storage = tab === "storage", settings = tab === "settings", stats = tab === "stats";
   $("admin-tab-users").classList.toggle("active", users);
+  $("admin-tab-stats").classList.toggle("active", stats);
   $("admin-tab-storage").classList.toggle("active", storage);
   $("admin-tab-settings").classList.toggle("active", settings);
   $("admin-list").classList.toggle("hidden", !users);
+  $("admin-stats").classList.toggle("hidden", !stats);
   $("admin-storage").classList.toggle("hidden", !storage);
   if (users) {
     $("admin-reg").classList.add("hidden");
+  } else if (stats) {
+    $("admin-reg").classList.add("hidden");
+    renderAdminStats();
   } else if (storage) {
     $("admin-reg").classList.add("hidden");
     renderAdminStorage();
@@ -2833,6 +3012,77 @@ function renderAdminStorage() {
       });
     });
   }).catch(function (err) { usageEl.textContent = "Ошибка: " + err.message; });
+}
+
+/* ---------- Вкладка «Статистика»: активность пользователей ---------- */
+// Читает все сообщения чатов (как «Хранилище») и считает: сколько написал
+// каждый пользователь всего и за последние 24 часа, плюс занятое медиа
+// (счётчик mediaBytes из профиля — сканировать его не нужно).
+function renderAdminStats() {
+  if (!isAdmin()) { $("admin-stats").classList.add("hidden"); return; }
+  $("admin-stats").classList.remove("hidden");
+  var body = $("admin-stats-body");
+  body.textContent = "Считаю…";
+
+  var db = state.fb.db;
+  db.collection("rooms").get().then(function (roomsSnap) {
+    var jobs = [];
+    roomsSnap.forEach(function (d) { jobs.push(d.ref); });
+
+    var perUser = {};   // uid -> { total, day, media }
+    var dayAgo = Date.now() - 24 * 3600 * 1000;
+    var totalMsgs = 0, dayMsgs = 0, noAccess = 0;
+
+    var reads = jobs.map(function (ref) {
+      return ref.collection("messages").get().then(function (msnap) {
+        msnap.forEach(function (md) {
+          var m = md.data();
+          var uid = m.uid || "?";
+          var row = perUser[uid] || (perUser[uid] = { total: 0, day: 0, media: 0 });
+          row.total++;
+          totalMsgs++;
+          var ts = m.createdAt && m.createdAt.toMillis ? m.createdAt.toMillis() : 0;
+          if (ts >= dayAgo) { row.day++; dayMsgs++; }
+          if (m.mediaData) row.media += String(m.mediaData).length;
+        });
+      }).catch(function () { noAccess++; });
+    });
+
+    Promise.all(reads).then(function () {
+      var uids = Object.keys(perUser).sort(function (a, b) { return perUser[b].total - perUser[a].total; });
+      var nameOf = function (uid) {
+        var u = state.users[uid];
+        return (u && u.nickname) || "uid " + uid.slice(0, 6);
+      };
+      var html = '<div class="stat-cards">' +
+        '<div class="stat-card"><div class="stat-num">' + totalMsgs + '</div><div class="stat-cap">сообщений всего</div></div>' +
+        '<div class="stat-card"><div class="stat-num">' + dayMsgs + '</div><div class="stat-cap">за 24 часа</div></div>' +
+        '<div class="stat-card"><div class="stat-num">' + uids.length + '</div><div class="stat-cap">писавших</div></div>' +
+        "</div>";
+      if (noAccess) html += '<div class="muted" style="font-size:12px">В ' + noAccess + ' чатах статистику собрать не удалось</div>';
+      html += '<div class="admin-subhead"><h4>Топ по сообщениям</h4></div>';
+      if (!uids.length) html += '<div class="muted" style="font-size:13px">Сообщений пока нет</div>';
+      uids.slice(0, 10).forEach(function (uid, i) {
+        var r = perUser[uid];
+        html += '<div class="stat-row"><span class="stat-place">' + (i + 1) + "</span>" +
+          '<span class="stat-name">' + escapeHtml(nameOf(uid)) + "</span>" +
+          '<span class="stat-val">' + r.total + ' сообщ.' + (r.day ? ' · <b>' + r.day + '</b> за сутки' : "") + "</span></div>";
+      });
+      // Занятое медиа — из профилей (mediaBytes, растёт с каждой отправкой)
+      var mediaUids = Object.keys(state.users)
+        .filter(function (uid) { return (state.users[uid].mediaBytes || 0) > 0; })
+        .sort(function (a, b) { return (state.users[b].mediaBytes || 0) - (state.users[a].mediaBytes || 0); });
+      if (mediaUids.length) {
+        html += '<div class="admin-subhead"><h4>Занято медиа</h4></div>';
+        mediaUids.slice(0, 10).forEach(function (uid) {
+          html += '<div class="stat-row"><span class="stat-place"></span>' +
+            '<span class="stat-name">' + escapeHtml(state.users[uid].nickname || "uid " + uid.slice(0, 6)) + "</span>" +
+            '<span class="stat-val">' + fmtSize(state.users[uid].mediaBytes) + "</span></div>";
+        });
+      }
+      body.innerHTML = html;
+    });
+  }).catch(function (err) { body.textContent = "Ошибка: " + err.message; });
 }
 
 /* ============================================================
@@ -3131,6 +3381,7 @@ function initUI() {
   });
   // Вкладки админ-панели: «Пользователи» / «Хранилище» / «Настройки»
   $("admin-tab-users").addEventListener("click", function () { switchAdminTab("users"); });
+  $("admin-tab-stats").addEventListener("click", function () { switchAdminTab("stats"); });
   $("admin-tab-storage").addEventListener("click", function () { switchAdminTab("storage"); });
   $("admin-tab-settings").addEventListener("click", function () { switchAdminTab("settings"); });
   $("admin-reg-toggle").addEventListener("change", function () {
@@ -3222,6 +3473,16 @@ function initUI() {
     });
   });
   $("back-btn").addEventListener("click", leaveRoom);
+  // Поиск по сообщениям открытого чата
+  $("msg-search-btn").addEventListener("click", openMsgSearch);
+  $("msg-search-close").addEventListener("click", closeMsgSearch);
+  $("msg-search-input").addEventListener("input", function () {
+    clearTimeout(state._searchTimer);
+    state._searchTimer = setTimeout(function () { doMsgSearch($("msg-search-input").value.trim()); }, 250);
+  });
+  $("msg-search-input").addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { e.stopPropagation(); closeMsgSearch(); }
+  });
   $("rename-btn").addEventListener("click", startRename);
   $("invite-btn").addEventListener("click", function (e) {
     e.stopPropagation();
@@ -3287,11 +3548,25 @@ function initConnBadge() {
     hideTimer = setTimeout(function () { badge.classList.add("hidden"); }, 1500);
   }
   function wentOffline() { show("spin"); }
+  // Серверная проверка канала с таймаутом: зависший запрос (ослепший канал,
+  // «вечная» сеть) не должен крутить спиннер бесконечно — на iPhone кружок
+  // восстановления крутился без остановки. "ok" — ответ пришёл; "error" —
+  // отказ (канал жив, сеть шалит); "timeout" — 15 с тишины, канал мёртв.
+  function checkChannel(cb) {
+    var settled = false;
+    function done(kind) { if (!settled) { settled = true; cb(kind); } }
+    state.fb.db.collection("meta").doc("app").get({ source: "server" })
+      .then(function () { done("ok"); })
+      .catch(function () { done("error"); });
+    setTimeout(function () { done("timeout"); }, 15000);
+  }
   function cameOnline() {
     show("spin");
-    state.fb.db.collection("meta").doc("app").get({ source: "server" })
-      .then(function () { show("ok"); hideSoon(); })
-      .catch(function () { wentOffline(); });
+    checkChannel(function (k) {
+      if (k === "ok") { show("ok"); hideSoon(); }
+      else if (k === "error") wentOffline();
+      else die();
+    });
   }
   window.addEventListener("offline", wentOffline);
   window.addEventListener("online", cameOnline);
@@ -3320,13 +3595,15 @@ function initConnBadge() {
   function probe() {
     if (probing || document.visibilityState !== "visible") return;
     probing = true;
-    var settled = false;
-    state.fb.db.collection("meta").doc("app").get({ source: "server" })
-      .then(function () { settled = true; probing = false; revive(); })
-      .catch(function () { settled = true; probing = false; revive(); });
-    setTimeout(function () {
-      if (!settled) { probing = false; die(); }
-    }, 15000);
+    checkChannel(function (k) {
+      probing = false;
+      if (k === "timeout") { die(); return; }
+      // Любой ответ (даже ошибка прав) доказывает, что канал жив
+      revive();
+      // Спиннер мог остаться с прошлого сбоя (кружок крутился вечно) —
+      // канал подтверждён, гасим зелёной галочкой
+      if (badge.classList.contains("spin")) { show("ok"); hideSoon(); }
+    });
   }
   badge.addEventListener("click", function () {
     if (badge.classList.contains("dead")) location.reload();
@@ -3360,7 +3637,10 @@ document.addEventListener("DOMContentLoaded", function () {
   catch (e) { showScreen("setup-screen"); return; }
 
   initConnBadge();
-  showScreen("auth-screen");
+  // Сплэш: пока Firebase определяет, залогинен ли пользователь, показываем
+  // экран загрузки, а не форму входа (иначе залогиненный «зависал» на входе)
+  renderIcons(document);
+  showScreen("splash-screen");
 
   // Регистрация может быть отключена администратором (читается до входа,
   // rules: meta/app allow read: if true)
@@ -3372,6 +3652,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }).catch(function () {});
 
   state.fb.auth.onAuthStateChanged(function (user) {
+    clearTimeout(splashGuard);
     if (user) {
       state.user = user;
       enterApp();
@@ -3380,4 +3661,10 @@ document.addEventListener("DOMContentLoaded", function () {
       showScreen("auth-screen");
     }
   });
+
+  // Страховка: если определение входа зависло (мёртвый канал) — не держим
+  // сплэш вечно, показываем форму входа
+  var splashGuard = setTimeout(function () {
+    if (!$("splash-screen").classList.contains("hidden")) showScreen("auth-screen");
+  }, 12000);
 });
