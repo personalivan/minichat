@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MiniChat — мессенджер</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><defs><linearGradient id='g' x1='0' y1='0' x2='24' y2='24' gradientUnits='userSpaceOnUse'><stop stop-color='%23ff5a7a'/><stop offset='1' stop-color='%23e60023'/></linearGradient></defs><rect width='24' height='24' rx='7' fill='url(%23g)'/><path d='M4.5 18.75 20.25 12 4.5 5.25 4.5 10.5 16.75 12 4.5 13.5z' fill='white' transform='translate(12 12) rotate(-30) scale(0.82) translate(-9.936 -13.868)'/></svg>">
+  <!-- PWA: установка «на домашний экран» (iOS — через «Поделиться → На экран Домой») -->
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="MiniChat">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#e60023">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap">
+  <link rel="stylesheet" href="css/style.css">
+  <script>
+    // Тема применяется до отрисовки, чтобы не было вспышки светлым
+    try {
+      var t = localStorage.getItem("mg-theme");
+      if (t === "dark" || (!t && matchMedia("(prefers-color-scheme: dark)").matches)) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    } catch (e) {}
+  </script>
+</head>
+<body>
+
+  <!-- ======== Экран настройки (пока не вставлены ключи Firebase) ======== -->
+  <div id="setup-screen" class="screen hidden">
+    <div class="card setup-card">
+      <div class="logo-badge" data-icon="logo"></div>
+      <h1>Подключите Firebase</h1>
+      <p class="muted">Это займёт 5 минут. Нужен бесплатный аккаунт Google.</p>
+      <ol class="setup-steps">
+        <li>Откройте <a href="https://console.firebase.google.com" target="_blank" rel="noopener">console.firebase.google.com</a> → <b>Создать проект</b>.</li>
+        <li><b>Authentication</b> → Get started → <b>Email/Password</b> → Enable → Save.</li>
+        <li><b>Firestore Database</b> → Create database → регион любой → Start in <b>production mode</b>.</li>
+        <li>Project settings (шестерёнка) → Your apps → <b>Web &lt;/&gt;</b> → зарегистрируйте → скопируйте <code>firebaseConfig</code>.</li>
+        <li>Вставьте значения в файл <code>js/firebase-config.js</code> и обновите страницу.</li>
+        <li>Скопируйте содержимое <code>firestore.rules</code> в Firestore → Rules → Publish.</li>
+      </ol>
+      <button id="setup-recheck-btn" class="btn-primary">Я вставил ключи — проверить</button>
+    </div>
+  </div>
+
+  <!-- ======== Экран входа / регистрации ======== -->
+  <div id="auth-screen" class="screen hidden">
+    <div class="card auth-card">
+      <div class="brand-row">
+        <div class="logo-badge" data-icon="logo"></div>
+        <h1>MiniChat</h1>
+      </div>
+      <p class="muted" id="auth-subtitle">Войдите или создайте аккаунт</p>
+
+      <div class="tabs">
+        <button id="tab-login" class="tab active">Вход</button>
+        <button id="tab-register" class="tab">Регистрация</button>
+      </div>
+
+      <form id="login-form" class="form">
+        <input id="login-email" class="input" type="email" placeholder="Email" autocomplete="email">
+        <div class="pass-wrap">
+          <input id="login-password" class="input" type="password" placeholder="Пароль" autocomplete="current-password">
+          <button type="button" class="pass-eye" data-eye="login-password" title="Показать пароль" data-icon="eye"></button>
+        </div>
+        <button class="btn-primary" type="submit">Войти</button>
+      </form>
+
+      <form id="register-form" class="form hidden">
+        <input id="reg-nickname" class="input" type="text" placeholder="Имя (видно в чатах)" maxlength="24" autocomplete="nickname">
+        <input id="reg-email" class="input" type="email" placeholder="Email" autocomplete="email">
+        <div class="pass-wrap">
+          <input id="reg-password" class="input" type="password" placeholder="Пароль (мин. 6 символов)" autocomplete="new-password">
+          <button type="button" class="pass-eye" data-eye="reg-password" title="Показать пароль" data-icon="eye"></button>
+        </div>
+        <p class="hint muted">Первый зарегистрированный пользователь становится администратором.</p>
+        <button class="btn-primary" type="submit">Создать аккаунт</button>
+      </form>
+
+      <div id="auth-error" class="error"></div>
+      <div id="auth-spinner" class="spinner hidden" data-icon="spinner"></div>
+    </div>
+  </div>
+
+  <!-- ======== Приложение ======== -->
+  <div id="app" class="app hidden">
+
+    <!-- Верхняя панель -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="logo-badge sm" data-icon="logo"></div>
+        <span class="brand-name">MiniChat</span>
+      </div>
+
+      <div class="topbar-search">
+        <span class="search-ico" data-icon="search"></span>
+        <input id="search-input" type="text" placeholder="Поиск чатов" autocomplete="off">
+      </div>
+
+      <div class="topbar-user">
+        <button id="admin-btn" class="icon-btn hidden" title="Админ-панель" data-icon="shield"></button>
+        <div id="my-avatar" class="avatar" title=""></div>
+        <div id="user-menu" class="menu hidden">
+          <div class="menu-head">
+            <div id="menu-nickname" class="menu-nick"></div>
+            <div id="menu-email" class="menu-mail muted"></div>
+          </div>
+          <button id="profile-btn" class="menu-item" data-icon="user">Профиль</button>
+          <button id="theme-btn" class="menu-item" data-icon="moon">Тёмная тема<span class="switch sm"><input type="checkbox" id="theme-toggle"><i></i></span></button>
+          <button id="sound-btn" class="menu-item" data-icon="volume">Звук<span class="switch sm"><input type="checkbox" id="sound-toggle"><i></i></span></button>
+          <button id="soundkind-btn" class="menu-item" data-icon="music">Мелодия<span id="soundkind-name" class="menu-value">Поп</span></button>
+          <button id="logout-btn" class="menu-item" data-icon="logout">Выйти</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="layout">
+      <!-- Список чатов -->
+      <aside class="rooms-pane">
+        <div class="room-create">
+          <input id="room-input" class="input" type="text" maxlength="32" placeholder="Новый чат" autocomplete="off">
+          <button id="join-room-btn" class="icon-btn accent" title="Создать чат" data-icon="plus"></button>
+        </div>
+        <!-- Разделение чатов как в Telegram: Все / Личные / Группы -->
+        <div class="room-tabs">
+          <button id="room-tab-all" class="room-tab active" type="button">Все</button>
+          <button id="room-tab-dm" class="room-tab" type="button">Личные</button>
+          <button id="room-tab-groups" class="room-tab" type="button">Группы</button>
+        </div>
+        <nav id="room-list" class="room-list"></nav>
+      </aside>
+
+      <!-- Чат -->
+      <main class="chat-pane">
+        <div id="chat-placeholder" class="chat-placeholder">
+          <div class="ph-icon" data-icon="chatbig"></div>
+          <h2>Выберите чат</h2>
+          <p class="muted">Нажмите «＋» слева — создадим новый чат.<br>Поделитесь его названием с друзьями.</p>
+        </div>
+
+        <div id="chat-view" class="chat-view hidden">
+          <header class="chat-head">
+            <button id="back-btn" class="icon-btn only-mobile" data-icon="back"></button>
+            <div id="chat-avatar" class="avatar room"></div>
+            <div class="chat-head-text">
+              <div class="chat-title" id="chat-title"></div>
+              <div id="chat-sub" class="chat-sub"></div>
+            </div>
+            <span id="typing-status" class="typing-status hidden"></span>
+            <button id="rename-btn" class="icon-btn sm rename-btn" title="Переименовать чат" data-icon="edit"></button>
+            <div id="invite-wrap" class="attach-wrap">
+              <button id="invite-btn" class="icon-btn sm" title="Участники чата" data-icon="userplus"></button>
+              <div id="invite-menu" class="menu hidden"></div>
+            </div>
+            <div class="flex-spacer"></div>
+            <div id="chat-actions"></div>
+          </header>
+
+          <div id="messages" class="messages"></div>
+
+          <!-- Кнопка «вниз»: видна при прокрутке вверх, показывает непрочитанные -->
+          <button id="scroll-down-btn" class="scroll-down hidden" type="button" title="Вниз">
+            <span id="sd-badge" class="sd-badge hidden"></span>
+            <span class="sd-arrow" data-icon="chevrondown"></span>
+          </button>
+
+          <footer class="composer">
+            <div id="compose-bar" class="compose-bar hidden">
+              <div class="compose-quote">
+                <div id="compose-quote-title" class="compose-quote-title"></div>
+                <div id="compose-quote-text" class="compose-quote-text"></div>
+              </div>
+              <button id="compose-cancel-btn" class="icon-btn sm" title="Отменить" data-icon="x"></button>
+            </div>
+            <div id="attach-wrap" class="attach-wrap">
+              <button id="attach-btn" class="icon-btn" title="Прикрепить" data-icon="clip"></button>
+              <div id="attach-menu" class="menu hidden up">
+                <button class="menu-item" data-attach="image" data-icon="image">Фото</button>
+                <button class="menu-item" data-attach="file" data-icon="file">Файл</button>
+              </div>
+            </div>
+            <button id="mic-btn" class="icon-btn" title="Голосовое сообщение" data-icon="mic"></button>
+            <textarea id="msg-input" rows="1" placeholder="Сообщение"></textarea>
+            <button id="send-btn" class="icon-btn accent" title="Отправить" data-icon="send"></button>
+            <div id="rec-bar" class="rec-bar hidden">
+              <span class="rec-dot"></span>
+              <span id="rec-time">0:00</span>
+              <span class="muted">запись…</span>
+              <button id="rec-cancel-btn" class="icon-btn sm" title="Отменить" data-icon="x"></button>
+              <button id="rec-stop-btn" class="icon-btn sm accent" title="Отправить" data-icon="send"></button>
+            </div>
+            <div id="upload-bar" class="upload-bar muted hidden">Загрузка… <span id="upload-name"></span></div>
+          </footer>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- ======== Админ-панель ======== -->
+  <aside id="admin-panel" class="admin-panel hidden">
+    <header class="admin-head">
+      <span data-icon="shield"></span>
+      <h2>Управление правами</h2>
+      <div class="flex-spacer"></div>
+      <button id="admin-close-btn" class="icon-btn" data-icon="x"></button>
+    </header>
+    <div class="admin-tabs">
+      <button id="admin-tab-users" class="admin-tab active" type="button">Пользователи</button>
+      <button id="admin-tab-storage" class="admin-tab" type="button">Хранилище</button>
+      <button id="admin-tab-settings" class="admin-tab" type="button">Настройки</button>
+    </div>
+    <div id="admin-list" class="admin-list"></div>
+
+    <div id="admin-storage" class="admin-storage hidden">
+      <header class="admin-subhead">
+        <h3>Хранилище и чаты</h3>
+      </header>
+      <div id="admin-usage" class="admin-usage muted"></div>
+      <div class="admin-subhead"><h4>Чаты</h4></div>
+      <div id="admin-rooms" class="admin-rooms"></div>
+    </div>
+
+    <div id="admin-reg" class="admin-reg hidden">
+      <header class="admin-subhead"><h3>Регистрация</h3></header>
+      <label class="switch-row" for="admin-reg-toggle">
+        <span>Новая регистрация разрешена</span>
+        <span class="switch"><input type="checkbox" id="admin-reg-toggle"><i></i></span>
+      </label>
+      <p class="admin-reg-hint muted">Когда выключено, новые аккаунты создать нельзя — проверяется на сервере.</p>
+      <header class="admin-subhead"><h4>Лимит чатов</h4></header>
+      <label class="switch-row" for="admin-maxrooms">
+        <span>Групповых чатов на пользователя</span>
+        <input type="number" id="admin-maxrooms" class="input admin-maxrooms" min="0" max="100" placeholder="3">
+      </label>
+      <button id="admin-maxrooms-save" class="btn-secondary" type="button">Сохранить лимит</button>
+      <p class="admin-reg-hint muted">По умолчанию 3; 0 — без лимита. Личные диалоги не считаются, администратор не ограничен.</p>
+      <header class="admin-subhead"><h4>Лимит медиа</h4></header>
+      <label class="switch-row" for="admin-maxusermb">
+        <span>МБ хранилища на пользователя</span>
+        <input type="number" id="admin-maxusermb" class="input admin-maxrooms" min="0" max="10000" placeholder="0">
+      </label>
+      <button id="admin-maxusermb-save" class="btn-secondary" type="button">Сохранить лимит медиа</button>
+      <p class="admin-reg-hint muted">Сколько всего медиа (фото, файлы, голосовые) может занять один пользователь. 0 — без лимита. Проверяется на сервере; администратор не ограничен.</p>
+    </div>
+  </aside>
+
+  <div id="conn-badge" class="conn-badge hidden"></div>
+  <div id="toast" class="toast hidden"></div>
+  <div id="msg-popup" class="msg-popup hidden"></div>
+  <div id="blocked-screen" class="screen hidden">
+    <div class="card">
+      <h1>Аккаунт заблокирован</h1>
+      <p class="muted">Администратор ограничил доступ к этому аккаунту.</p>
+      <button id="blocked-logout-btn" class="btn-primary">Выйти</button>
+    </div>
+  </div>
+
+  <input type="file" id="file-image" accept="image/*" class="visually-hidden">
+  <input type="file" id="file-any" class="visually-hidden">
+  <input type="file" id="file-avatar" accept="image/*" class="visually-hidden">
+
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-check-compat.js"></script>
+  <script src="js/firebase-config.js"></script>
+  <script src="js/app.js"></script>
+  <script>
+    // Service Worker — только на https (на localhost-разработке не мешает:
+    // сервер без кеширования остаётся честным источником свежего кода)
+    if ("serviceWorker" in navigator && location.protocol === "https:") {
+      navigator.serviceWorker.register("./sw.js").catch(function () {});
+    }
+  </script>
+</body>
+</html>

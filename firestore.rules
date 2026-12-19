@@ -1,0 +1,311 @@
+rules_version = '2';
+
+// ============================================================
+// MiniChat — правила Firestore (приватные чаты по приглашению).
+// Скопируйте в Firebase Console → Firestore Database → Rules → Publish.
+//
+// Права проверяются НА СЕРВЕРЕ:
+//  - комнату и её сообщения видят ТОЛЬКО участники (поле members);
+//  - новый пользователь попадает в чат только через приглашение
+//    (участник добавляет его uid в members);
+//  - писать сообщения могут только авторизованные, не забаненные и не в муте;
+//  - менять роли может только администратор;
+//  - модераторы могут мутить/банить только обычных пользователей;
+//  - редактировать сообщение может только его автор (и только текст);
+//  - удалять сообщение — автор или модератор/админ;
+//  - переименовывать чат, приглашать людей и удалять чат может только
+//    админ чата (создатель, назначенный админ или глобальный администратор);
+//  - участник может выйти из группового чата (убирает из members только себя);
+//  - удалять комнату целиком — админ чата или глобальный админ.
+// ============================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function notBanned() {
+      return signedIn() && me().banned == false;
+    }
+    function notMuted() {
+      return signedIn() && me().mutedUntil < request.time.toMillis();
+    }
+    function isAdmin() {
+      return signedIn() && me().role == 'admin';
+    }
+    function isModerator() {
+      return signedIn() && (me().role == 'admin' || me().role == 'moderator');
+    }
+    // Регистрация открыта, пока администратор не выключил её в meta/app
+    function registrationOpen() {
+      return !exists(/databases/$(database)/documents/meta/app)
+        || get(/databases/$(database)/documents/meta/app).data.regDisabled != true;
+    }
+
+    // ---------- Пользователи ----------
+    match /users/{uid} {
+      allow read: if signedIn();
+
+      // Регистрация: свой документ; роль admin возможна только у самого
+      // первого пользователя (мета-документ meta/boot ещё не существует
+      // и создаётся в том же batch — проверяется атомарно).
+      allow create: if signedIn() && request.auth.uid == uid
+        && registrationOpen()
+        && request.resource.data.banned == false
+        && request.resource.data.mutedUntil == 0
+        && (
+          request.resource.data.role == 'user'
+          || (request.resource.data.role == 'admin'
+              && !exists(/databases/$(database)/documents/meta/boot)
+              && getAfter(/databases/$(database)/documents/meta/boot).data.owner == request.auth.uid)
+        );
+
+      // Админ может менять любые поля профиля.
+      // Модераторы — только мут/бан обычных пользователей.
+      // Пользователь — свой профиль (ник, email, аватар-фото, отметки прочтения,
+      // время последней активности для статуса «в сети»).
+      allow update: if isAdmin()
+        || (isModerator()
+            && resource.data.role == 'user'
+            && request.resource.data.role == resource.data.role
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['banned', 'mutedUntil']))
+        || (request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['nickname', 'email', 'avatarColor', 'photo', 'photoV', 'reads', 'lastSeen', 'roomsCreated', 'mediaBytes'])
+            // счётчик созданных групп можно только увеличивать ровно на 1
+            // (в том же batch, что и создание комнаты — так работает лимит).
+            // ВАЖНО: request.resource.data на update — будущий документ целиком,
+            // поэтому «поле менялось?» проверяем по diff().affectedKeys()
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['roomsCreated'])
+                || request.resource.data.roomsCreated
+                   == resource.data.get('roomsCreated', 0) + 1)
+            && (!('photo' in request.resource.data)
+                || (request.resource.data.photo is string
+                    && request.resource.data.photo.size() <= 150000
+                    && request.resource.data.photo.matches('data:image/.*;base64,.*'))));
+
+      allow delete: if false;
+    }
+
+    // ---------- Точка бутстрапа «первого администратора» ----------
+    match /meta/boot {
+      allow read: if signedIn();
+      allow create: if signedIn() && !exists(/databases/$(database)/documents/meta/boot);
+      allow update, delete: if false;
+    }
+
+    // ---------- Настройки приложения (вкл/выкл регистрации, лимиты) ----------
+    // Чтение публичное: экран входа проверяет флаг до авторизации.
+    // maxRooms, если задан, — целое 0..100.
+    // maxUserMb — лимит медиа на пользователя в мегабайтах, целое 0..10000.
+    match /meta/app {
+      allow read: if true;
+      allow write: if isAdmin()
+        && (!('maxRooms' in request.resource.data)
+            || (request.resource.data.maxRooms is number
+                && request.resource.data.maxRooms >= 0
+                && request.resource.data.maxRooms <= 100))
+        && (!('maxUserMb' in request.resource.data)
+            || (request.resource.data.maxUserMb is number
+                && request.resource.data.maxUserMb >= 0
+                && request.resource.data.maxUserMb <= 10000));
+    }
+
+    // ---------- Комнаты ----------
+    match /rooms/{roomId} {
+      // Комнату и её метаданные видят только участники (или админ).
+      function canSeeRoom() {
+        return signedIn()
+          && (request.auth.uid in resource.data.members || isAdmin());
+      }
+      // Админ чата: создатель, назначенный админ или глобальный администратор.
+      // Может переименовывать чат, приглашать людей и удалять чат целиком.
+      function isRoomAdmin() {
+        return resource.data.owner == request.auth.uid
+          || request.auth.uid in resource.data.admins;
+      }
+
+      // Лимит групповых чатов на пользователя (meta/app.maxRooms):
+      // счётчик users/{uid}.roomsCreated в том же batch обязан вырасти
+      // ровно на 1 и не превысить лимит. Личный диалог лимит не тратит.
+      // Лимит не задан — по умолчанию 3; 0 — без лимита.
+      // (в rules нет if-стейтментов — только тернарные выражения)
+      function maxRoomsLimit() {
+        return !exists(/databases/$(database)/documents/meta/app)
+          ? 3
+          : (('maxRooms' in get(/databases/$(database)/documents/meta/app).data)
+              ? get(/databases/$(database)/documents/meta/app).data.maxRooms
+              : 3);
+      }
+      function groupLimitOk() {
+        return isAdmin()
+          || maxRoomsLimit() <= 0
+          || (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('roomsCreated', 0)
+                == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('roomsCreated', 0) + 1
+              && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('roomsCreated', 0)
+                <= maxRoomsLimit());
+      }
+
+      // Лимит медиа на пользователя (meta/app.maxUserMb, мегабайт):
+      // счётчик занятого места users/{uid}.mediaBytes обязан вырасти ровно
+      // на размер медиа в том же batch, что и сообщение (getAfter() видит
+      // счётчик уже с инкрементом), и уложиться в квоту — атомарно.
+      // Лимит 0 (или не задан) — без ограничений; администратор не ограничен.
+      function maxUserMbLimit() {
+        return !exists(/databases/$(database)/documents/meta/app)
+          ? 0
+          : (('maxUserMb' in get(/databases/$(database)/documents/meta/app).data)
+              ? get(/databases/$(database)/documents/meta/app).data.maxUserMb
+              : 0);
+      }
+      function mediaQuotaOk() {
+        return isAdmin()
+          || maxUserMbLimit() <= 0
+          || (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('mediaBytes', 0)
+                == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('mediaBytes', 0)
+                   + request.resource.data.mediaData.size()
+              && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('mediaBytes', 0)
+                <= maxUserMbLimit() * 1048576);
+      }
+
+      allow read: if canSeeRoom();
+
+      allow create: if notBanned()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 64
+        && request.resource.data.owner == request.auth.uid
+        && request.resource.data.admins == [request.auth.uid]
+        && (
+          // личный диалог «написать пользователю»: ровно двое, создатель среди них
+          (request.resource.data.get('dm', []).size() == 2
+              && request.auth.uid in request.resource.data.dm
+              && request.resource.data.members.hasAll(request.resource.data.dm)
+              && request.resource.data.members.size() == 2)
+          // групповой чат: создатель — единственный участник, лимит соблюдён
+          || (request.resource.data.members == [request.auth.uid]
+              && groupLimitOk())
+        );
+
+      // Любой участник обновляет превью списка (lastTs/lastText).
+      // Название, участники и права админов чата — только админ чата/глобальный админ.
+      // members только растёт (приглашение); admins может меняться только у создателя/глобального админа.
+      // Присоединение по ссылке-приглашению: пользователь добавляет СЕБЯ в members,
+      // отправляя joinProof — он обязан совпасть с joinCode комнаты (код знают
+      // только те, у кого есть ссылка). Затем joinProof убирается участником.
+      allow update: if signedIn() && (
+        (request.auth.uid in resource.data.members
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['lastTs', 'lastText', 'lastUid']))
+        || (notBanned()
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['members', 'joinProof'])
+          && request.resource.data.get('joinProof', '') == resource.data.joinCode
+          && request.resource.data.members.hasAll(resource.data.members)
+          && request.resource.data.members.size() == resource.data.members.size() + 1
+          && request.auth.uid in request.resource.data.members
+          && !(request.auth.uid in resource.data.members)
+          // личный диалог не расширяется — даже по ссылке-приглашению
+          && !('dm' in resource.data))
+        || (request.auth.uid in resource.data.members
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['joinProof'])
+          && !('joinProof' in request.resource.data))
+        // Выход из группового чата: участник убирает из members только себя
+        // (админ чата — заодно и себя из admins). Личный диалог покинуть нельзя.
+        || (signedIn() && !('dm' in resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['members', 'admins'])
+          && request.auth.uid in resource.data.members
+          && !(request.auth.uid in request.resource.data.members)
+          && resource.data.members.hasAll(request.resource.data.members)
+          && request.resource.data.members.size() == resource.data.members.size() - 1
+          && (request.resource.data.admins.hasAll(resource.data.admins)
+              || (request.auth.uid in resource.data.admins
+                  && request.resource.data.admins.size() == resource.data.admins.size() - 1)))
+        || ((isAdmin() || isRoomAdmin())
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['name', 'lastTs', 'lastText', 'lastUid', 'members', 'admins', 'joinCode', 'dm'])
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 64
+          // у личного диалога состав участников не меняется никогда
+          && (!('dm' in resource.data)
+              || request.resource.data.members.size() == resource.data.members.size())
+          && request.resource.data.members.hasAll(resource.data.members)
+          && request.resource.data.members.size() <= 100
+          && (request.resource.data.admins.hasAll(resource.data.admins)
+              || resource.data.owner == request.auth.uid
+              || isAdmin()))
+      );
+
+      allow delete: if isAdmin()
+        || (signedIn() && (resource.data.owner == request.auth.uid
+            || request.auth.uid in resource.data.admins));
+
+      // ---------- Сообщения: только участники комнаты ----------
+      match /messages/{msgId} {
+        function inRoom() {
+          return signedIn()
+            && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.members;
+        }
+        // Админ чата может удалять любые сообщения в своём чате
+        function roomAdminOf() {
+          let room = get(/databases/$(database)/documents/rooms/$(roomId)).data;
+          return signedIn() && (room.owner == request.auth.uid
+            || request.auth.uid in room.admins);
+        }
+
+        // Глобальный админ читает сообщения любой комнаты — вкладка
+        // «Хранилище» считает объём всех чатов (удалять чаты он и так может)
+        allow read: if inRoom() || isAdmin();
+
+        allow create: if inRoom() && notBanned() && notMuted()
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.type in ['text', 'image', 'voice', 'file']
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 4000
+          && request.resource.data.nick is string
+          && request.resource.data.nick.size() <= 32
+          // Медиа хранится прямо в документе как data:URL (base64).
+          // 500 КБ файла ≈ 683 КБ base64; документ Firestore ограничен 1 МБ.
+          // Размер засчитывается в лимит хранилища пользователя (mediaBytes).
+          && (request.resource.data.type == 'text'
+              || (request.resource.data.mediaData is string
+                  && request.resource.data.mediaData.size() > 0
+                  && request.resource.data.mediaData.size() <= 700000
+                  && request.resource.data.mediaData.matches('data:.*;base64,.*')
+                  && mediaQuotaOk()))
+          // Цитата ответа (если есть) — ограниченные строки
+          && request.resource.data.get('reTo', '').size() <= 64
+          && request.resource.data.get('reNick', '').size() <= 32
+          && request.resource.data.get('reText', '').size() <= 200;
+
+        // Редактирование: только автор, только текст и отметка времени правки
+        allow update: if request.auth != null
+          && resource.data.uid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['text', 'editedAt'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 4000;
+
+        allow delete: if resource.data.uid == request.auth.uid
+          || isModerator() || roomAdminOf();
+      }
+
+      // ---------- Индикатор «печатает…» ----------
+      // Свою запись участник создаёт/обновляет/удаляет сам; читать — все участники.
+      match /typing/{uid} {
+        allow read: if signedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.members;
+        allow create, update, delete: if signedIn()
+          && request.auth.uid == uid
+          && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.members;
+      }
+    }
+  }
+}
